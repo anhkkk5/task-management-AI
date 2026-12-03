@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { authMiddleware } from "../../middleware/auth.middleware";
+import { adminMiddleware } from "../../middleware/admin.middleware";
 import { aiLimiter } from "../../middleware/rate-limit.middleware";
 import {
   chat,
@@ -15,6 +16,9 @@ import {
   renameConversation,
   applyCalendarAction,
   getUsageSummary,
+  listKbDocs,
+  createKbDoc,
+  deleteKbDoc,
 } from "./ai.controller";
 
 const aiRouter = Router();
@@ -27,6 +31,9 @@ aiRouter.post("/chat", chat);
 aiRouter.post("/chat/stream", chatStream);
 aiRouter.post("/apply-calendar-action", applyCalendarAction);
 aiRouter.get("/usage-summary", getUsageSummary);
+aiRouter.get("/kb/docs", adminMiddleware, listKbDocs);
+aiRouter.post("/kb/docs", adminMiddleware, createKbDoc);
+aiRouter.delete("/kb/docs/:id", adminMiddleware, deleteKbDoc);
 aiRouter.get("/conversations", listConversations);
 aiRouter.get(
   "/conversations/by-parent/:parentTaskId",

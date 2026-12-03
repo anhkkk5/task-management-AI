@@ -23,7 +23,7 @@ const PURE_THANKS_RE =
   /^(cam on(\s+(ban|anh|chi|em|ad|bot|moi nguoi))?(\s+(nhieu|lam|nhe|nha))?|thank(s| you)?(\s+very\s+much)?|ok(e|ela|ay)?|tam biet|bye+)$/i;
 
 const APP_GUIDE_EXPLICIT_RE =
-  /\b(o dau|nut nao|trang nao|man hinh nay|chuc nang|tinh nang|taskmind|ai breakdown|ai copilot|quiet hours|khong lam phien|digest email|gom nhom thong bao|snooze|tam an|kanban|user habits|thoi quen lam viec|lich hang ngay|daily routine|daily routines|cho phep chen|bao loi|gop y|ho tro su dung|how to use taskmind|where is)\b/i;
+  /\b(o dau|nut nao|trang nao|man hinh nay|chuc nang|tinh nang|taskmind|ai breakdown|ai copilot|quiet hours|khong lam phien|digest email|gom nhom thong bao|snooze|tam an|kanban|user habits|thoi quen lam viec|lich hang ngay|daily routine|daily routines|cho phep chen|bao loi|gop y|ho tro su dung|how to use taskmind|where is|quick add|them nhanh 1 dong|sprint tuan|gan nhieu nhom|mcp|hybrid rag|kien truc he thong|tai lieu he thong|he thong hoat dong)\b/i;
 
 const APP_GUIDE_HOWTO_RE =
   /\b(huong dan|cach dung|cach su dung|cach tao|cach them|cach sua|cach xoa|cach moi|cach bat|cach tat|cach cai dat|cach xem|lam sao de|lam sao|lam the nao|how to|guide)\b/i;
@@ -38,6 +38,13 @@ const inferKbModule = (
   normalizedText: string,
   currentPage?: string,
 ): KbModule | undefined => {
+  if (
+    /\b(mcp|hybrid rag|kien truc|thuat toan|edf|guardrail|tai lieu he thong|tong quan he thong)\b/.test(
+      normalizedText,
+    )
+  ) {
+    return "system";
+  }
   if (
     /\b(thong bao|notification|snooze|tam an|quiet hours|khong lam phien|digest|gom nhom|nhac nho)\b/.test(
       normalizedText,

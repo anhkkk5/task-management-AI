@@ -10,6 +10,7 @@ export interface IDailyRoutine extends Document {
   category: string;  // "personal" | "health" | "work" | "study" | "lifestyle"
   color: string;     // Mã màu hiển thị trên lịch
   allowTaskOverlap: boolean; // true = Cho phép AI chèn task vào khung giờ này; false = Cố định, không cho chèn
+  linkedTeamIds: Types.ObjectId[]; // Danh sách các nhóm được phép xếp công việc lồng vào khung giờ này
   isActive: boolean;
   excludedDates?: string[]; // Danh sách các ngày ngoại lệ không áp dụng (YYYY-MM-DD)
   createdAt: Date;
@@ -31,6 +32,10 @@ const DailyRoutineSchema = new Schema<IDailyRoutine>(
     category: { type: String, default: "personal" },
     color: { type: String, default: "#10b981" },
     allowTaskOverlap: { type: Boolean, default: false },
+    linkedTeamIds: {
+      type: [{ type: Schema.Types.ObjectId, ref: "Team" }],
+      default: [],
+    },
     isActive: { type: Boolean, default: true, index: true },
     excludedDates: {
       type: [String],

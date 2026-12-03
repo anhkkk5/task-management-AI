@@ -26,6 +26,7 @@ import {
 } from "./ai-intent";
 import { routeChatMessage } from "./agents/agent-router";
 import { guideAgent } from "./agents/guide.agent";
+import { systemAgent, type AgentTrace } from "./agents/system-agent.service";
 import { aiGuardrailService } from "./agents/ai-guardrails.service";
 import { aiUsageService } from "./ai-usage.service";
 import {
@@ -62,6 +63,7 @@ export const aiChatService = {
     tasksCreated?: number;
     cached?: boolean;
     route?: string;
+    agentTrace?: AgentTrace;
     usage?: {
       promptTokens?: number;
       completionTokens?: number;
@@ -257,6 +259,7 @@ export const aiChatService = {
       usage: undefined,
     };
     let tasksCreatedCount = 0;
+    let agentTrace: AgentTrace | undefined;
 
     const domain = detectDomainFromTask({
       parentTaskTitle: input.subtaskContext?.parentTaskTitle,
@@ -267,7 +270,7 @@ export const aiChatService = {
 
     try {
       if (decision.route === "APP_GUIDE" && !input.systemPrompt) {
-        result = await guideAgent.run({
+        const guideRes = await guideAgent.run({
           userId,
           message: input.message,
           userLang,
@@ -277,6 +280,38 @@ export const aiChatService = {
           model: input.model,
           maxTokens: input.maxTokens,
         });
+        result = guideRes;
+        agentTrace = {
+          agentName: "Guide & Docs Agent",
+          route: "APP_GUIDE",
+          retrievalMode: guideRes.retrievalMode,
+          sources: guideRes.sources ?? [],
+          steps: guideRes.steps ?? [],
+        };
+      } else if (
+        decision.route === "GENERAL_CHAT" &&
+        !input.systemPrompt &&
+        !input.subtaskContext
+      ) {
+        const agentRes = await systemAgent.run({
+          userId,
+          message: input.message,
+          userLang,
+          currentPage: input.currentPage,
+          historyForAI,
+          model: input.model,
+          maxTokens: input.maxTokens,
+        });
+        result = {
+          content: agentRes.content,
+          model: agentRes.model,
+          usage: agentRes.usage,
+          retrievalMode: agentRes.agentTrace.retrievalMode,
+          kbChunksUsed: agentRes.agentTrace.sources.length,
+          guardrailFlags: agentRes.guardrailFlags,
+        };
+        tasksCreatedCount = agentRes.tasksCreated;
+        agentTrace = agentRes.agentTrace;
       } else {
         const quota = await aiGuardrailService.checkDailyQuota(userId);
         if (!quota.allowed) {
@@ -355,6 +390,22 @@ export const aiChatService = {
             usage: calResult.usage,
           };
           tasksCreatedCount = calResult.tasksCreatedCount;
+          agentTrace = {
+            agentName: "Calendar & Schedule Agent",
+            route: "CALENDAR_TASK",
+            sources: [],
+            steps: [
+              {
+                tool: "calendar_orchestrator",
+                label: "Kiểm tra lịch 7 ngày & xử lý lịch trình",
+                summary:
+                  tasksCreatedCount > 0
+                    ? `Đã tạo ${tasksCreatedCount} công việc lên lịch`
+                    : "Đã đối chiếu lịch bận/rảnh và lập đề xuất",
+                status: "ok",
+              },
+            ],
+          };
         } else {
           result = await aiProvider.chat({
             purpose: "chat",
@@ -404,14 +455,20 @@ export const aiChatService = {
       role: "assistant",
       content: finalAssistantContent,
       tokens: result.usage?.totalTokens,
-      meta: currentSubtaskKey
-        ? {
-            kind: "chat",
-            subtaskKey: currentSubtaskKey,
-            subtaskTitle: input.subtaskContext?.subtaskTitle,
-            subtaskIndex: input.subtaskContext?.subtaskIndex,
-          }
-        : undefined,
+      meta:
+        currentSubtaskKey || agentTrace
+          ? {
+              kind: "chat",
+              ...(currentSubtaskKey
+                ? {
+                    subtaskKey: currentSubtaskKey,
+                    subtaskTitle: input.subtaskContext?.subtaskTitle,
+                    subtaskIndex: input.subtaskContext?.subtaskIndex,
+                  }
+                : {}),
+              ...(agentTrace ? { payload: { agentTrace } } : {}),
+            }
+          : undefined,
     });
 
     await aiRepository.touchConversationUpdatedAt({
@@ -458,6 +515,7 @@ export const aiChatService = {
       conversationId: String(conversationObjectId),
       model: result.model,
       route: decision.route,
+      ...(agentTrace ? { agentTrace } : {}),
       ...(result.cached ? { cached: true } : {}),
       usage: result.usage,
       ...(tasksCreatedCount > 0 ? { tasksCreated: tasksCreatedCount } : {}),

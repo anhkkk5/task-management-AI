@@ -13,6 +13,7 @@ export type PublicAiMessage = {
   role: string;
   content: string;
   tokens?: number;
+  agentTrace?: unknown;
   createdAt: Date;
 };
 
@@ -30,5 +31,6 @@ export const toPublicMessage = (m: AiMessageDoc): PublicAiMessage => ({
   role: m.role,
   content: m.content,
   tokens: m.tokens,
+  agentTrace: (m.meta?.payload as any)?.agentTrace,
   createdAt: m.createdAt,
 });

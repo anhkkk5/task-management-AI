@@ -1,117 +1,46 @@
 import { Types } from "mongoose";
-import { createHash } from "crypto";
 import { aiProvider } from "../ai/ai.provider";
 import { taskRepository } from "../task/task.repository";
-import { userHabitRepository } from "../user/user-habit.repository";
 import { aiScheduleRepository } from "../ai-schedule/ai-schedule.repository";
 import { freeTimeService } from "../free-time/free-time.service";
 import { DailyRoutine } from "../routine/routine.model";
 import { extractJson } from "../ai/ai-utils";
-import { getRedis } from "../../services/redis.service";
 import { Team } from "../team/team.model";
-import {
-  getIndustry,
-  getLevelMultiplier,
-  LEVELS,
-  getPosition,
-} from "../catalog/catalog.data";
 import {
   intervalScheduler,
   slotFinder,
   productivityScorer,
   TimeInterval,
-} from "../scheduler";
+} from "./index";
+import {
+  EstimationMethod,
+  SchedulePlanInput,
+  SchedulePlanResult,
+  ScheduleWarning,
+  TaskEstimationMeta,
+  clamp,
+  formatTimeRange,
+  getDayOfWeek,
+  getTaskStartDateStr,
+  priorityWeight,
+  roundToNearest5,
+  toLocalDateStr,
+} from "./hybrid-schedule.types";
+import { ensureTaskPlanningInputsWithMeta } from "./hybrid-schedule.estimator";
+import {
+  buildOutsideAvailabilityBusySlots,
+  buildTaskSlotConstraintsForDate,
+  findOptimalSlotWithFallback,
+} from "./hybrid-schedule.slots";
 
-// ───── Types for estimation metadata ─────
-type EstimationMethod = "user" | "ai" | "heuristic" | "hybrid" | "default";
+export type {
+  EstimationMethod,
+  TaskEstimationMeta,
+  SchedulePlanInput,
+  SchedulePlanResult,
+  ScheduleWarning,
+};
 
-interface TaskEstimationMeta {
-  taskId: string;
-  method: EstimationMethod;
-  confidence: number; // 0-1
-  estimatedFields: string[]; // which fields were auto-filled
-  heuristicDuration?: number;
-  aiDifficulty?: "easy" | "medium" | "hard";
-  aiMultiplier?: number;
-  factors?: {
-    baseEstimate?: number;
-    priorityMultiplier?: number;
-    keywordMultiplier?: number;
-    levelMultiplier?: number;
-    historyMultiplier?: number;
-  };
-  finalDuration: number;
-  finalDailyTarget: number;
-  finalDailyMin: number;
-}
-
-function parseHHMMToMinutes(time: string): number {
-  const [h, m] = String(time)
-    .split(":")
-    .map((x) => parseInt(x, 10));
-  if (Number.isNaN(h) || Number.isNaN(m)) return -1;
-  if (h < 0 || h > 23 || m < 0 || m > 59) return -1;
-  return h * 60 + m;
-}
-
-function buildOutsideAvailabilityBusySlots(
-  date: Date,
-  availableSlots: Array<{ start: string; end: string }>,
-): TimeInterval[] {
-  const normalized = (Array.isArray(availableSlots) ? availableSlots : [])
-    .map((slot) => ({
-      start: parseHHMMToMinutes(slot.start),
-      end: parseHHMMToMinutes(slot.end),
-    }))
-    .filter((slot) => slot.start >= 0 && slot.end > slot.start)
-    .sort((a, b) => a.start - b.start);
-
-  // Nếu không có slot rảnh => block toàn bộ ngày
-  if (normalized.length === 0) {
-    const dayStart = new Date(date);
-    dayStart.setHours(0, 0, 0, 0);
-    const dayEnd = new Date(date);
-    dayEnd.setHours(24, 0, 0, 0);
-    return [{ start: dayStart, end: dayEnd, taskId: "UNAVAILABLE" }];
-  }
-
-  const blocked: TimeInterval[] = [];
-  let cursor = 0;
-
-  const toDateAtMinute = (baseDate: Date, minute: number): Date => {
-    const d = new Date(baseDate);
-    const h = Math.floor(minute / 60);
-    const m = minute % 60;
-    d.setHours(h, m, 0, 0);
-    return d;
-  };
-
-  for (const slot of normalized) {
-    if (slot.start > cursor) {
-      blocked.push({
-        start: toDateAtMinute(date, cursor),
-        end: toDateAtMinute(date, slot.start),
-        taskId: "UNAVAILABLE",
-      });
-    }
-    cursor = Math.max(cursor, slot.end);
-  }
-
-  if (cursor < 24 * 60) {
-    blocked.push({
-      start: toDateAtMinute(date, cursor),
-      end: toDateAtMinute(date, 24 * 60),
-      taskId: "UNAVAILABLE",
-    });
-  }
-
-  return blocked;
-}
-
-/**
- * HYBRID AI + Algorithm Schedule Service
- * AI chỉ phân tích high-level, backend algorithm chọn giờ cụ thể
- */
 export const hybridScheduleService = {
   estimateTaskPlanningInputs: async (
     userId: string,
@@ -213,54 +142,16 @@ export const hybridScheduleService = {
   },
 
   /**
-   * Main: Tạo schedule kết hợp AI + Algorithms
-   * - AI: Phân tích difficulty, priority, suggested order
-   * - Algorithms: Chọn giờ cụ thể, detect conflict, optimize
+   * Main: Tạo schedule kết hợp AI + Algorithms + Routine ↔ Multi-Team Work Block
+   * - Estimator: Ước lượng thời lượng Hybrid (User / Heuristic + AI + History)
+   * - AI: Phân tích high-level difficulty, priority, suggested order
+   * - Slot Engine: Phân luồng tự động task nhóm → Routine gắn linkedTeamIds,
+   *                task cá nhân → FreeTime ngoài giờ làm
    */
   schedulePlan: async (
     userId: string,
-    input: {
-      taskIds: string[];
-      startDate: Date;
-      schedulingStrategy?: "sequential" | "parallel" | "balanced";
-      distributionPattern?: "front-load" | "even" | "adaptive";
-    },
-  ): Promise<{
-    schedule: {
-      day: string;
-      date: string;
-      tasks: {
-        sessionId: string;
-        taskId: string;
-        title: string;
-        priority: string;
-        suggestedTime: string;
-        reason: string;
-        createSubtask: boolean;
-        algorithmUsed: string;
-        productivityScore?: number;
-      }[];
-    }[];
-    totalTasks: number;
-    suggestedOrder: string[];
-    personalizationNote: string;
-    stats: {
-      aiConflictsDetected: number;
-      autoRescheduled: number;
-      productivityOptimized: number;
-    };
-    warnings?: {
-      taskId: string;
-      title: string;
-      feasible: boolean;
-      daysLeft: number;
-      maxPossibleHours: number;
-      requiredHours: number;
-      shortfallHours: number;
-      message: string;
-    }[];
-    estimationMetadata?: TaskEstimationMeta[];
-  }> => {
+    input: SchedulePlanInput,
+  ): Promise<SchedulePlanResult> => {
     if (!Types.ObjectId.isValid(userId)) {
       throw new Error("USER_ID_INVALID");
     }
@@ -276,12 +167,11 @@ export const hybridScheduleService = {
       });
       if (task) tasks.push(task);
     }
-
     if (tasks.length === 0) {
       throw new Error("NO_VALID_TASKS");
     }
 
-    // 1.5 Preprocess planning inputs cho team tasks thiếu dữ liệu
+    // 1.5 Preprocess planning inputs cho tasks thiếu dữ liệu
     const estimationMetaMap = new Map<string, TaskEstimationMeta>();
     for (const task of tasks) {
       const meta = await ensureTaskPlanningInputsWithMeta(
@@ -294,7 +184,7 @@ export const hybridScheduleService = {
       }
     }
 
-    // Query teams to determine leadership permissions for team tasks
+    // Query teams để xác định quyền lãnh đạo cho cảnh báo gia hạn
     const teamIds = tasks
       .filter(
         (t) =>
@@ -311,39 +201,27 @@ export const hybridScheduleService = {
 
     const checkIsTeamLeader = (task: any): boolean => {
       if (!task.teamAssignment?.teamId) return false;
-      const teamIdStr = String(task.teamAssignment.teamId);
-      const team = teamMap.get(teamIdStr);
+      const team = teamMap.get(String(task.teamAssignment.teamId));
       const currentUserIdStr = String(userObjectId);
-      const assignedByStr = String(task.teamAssignment.assignedBy || "");
-
-      if (assignedByStr === currentUserIdStr) return true;
+      if (String(task.teamAssignment.assignedBy || "") === currentUserIdStr) {
+        return true;
+      }
       if (!team) return false;
-
-      const isOwner = String(team.ownerId) === currentUserIdStr;
-      const isLeaderRole = (team.members || []).some(
+      if (String(team.ownerId) === currentUserIdStr) return true;
+      return (team.members || []).some(
         (m: any) =>
           String(m.userId) === currentUserIdStr &&
           ["owner", "admin", "student_leader", "lecturer_leader"].includes(
             m.role,
           ),
       );
-      return isOwner || isLeaderRole;
     };
 
-    // ✅ DEADLINE VALIDATION: Kiểm tra tính khả thi trước khi schedule
+    // 2. Deadline feasibility validation
     const plannerStartDateOnly = new Date(
       `${toLocalDateStr(new Date(input.startDate))}T00:00:00`,
     );
-    const warnings: {
-      taskId: string;
-      title: string;
-      feasible: boolean;
-      daysLeft: number;
-      maxPossibleHours: number;
-      requiredHours: number;
-      shortfallHours: number;
-      message: string;
-    }[] = [];
+    const warnings: ScheduleWarning[] = [];
 
     for (const task of tasks) {
       if (!task.deadline) continue;
@@ -360,7 +238,6 @@ export const hybridScheduleService = {
           ? taskStartDateOnly
           : plannerStartDateOnly;
 
-      // Đếm số ngày có thể schedule thực tế (inclusive)
       const daysLeft = Math.max(
         1,
         Math.ceil(
@@ -368,11 +245,8 @@ export const hybridScheduleService = {
             (1000 * 60 * 60 * 24),
         ) + 1,
       );
-
       const requiredMinutes = task.estimatedDuration ?? 0;
 
-      // Với team task: nếu target/ngày đang thấp hơn mức tối thiểu cần thiết,
-      // auto-raise để tránh warning giả khi chính hệ thống là người estimate.
       if (task.teamAssignment && requiredMinutes > 0) {
         const requiredPerDay = Math.ceil(requiredMinutes / daysLeft);
         const enforcedDailyTarget = clamp(
@@ -409,8 +283,6 @@ export const hybridScheduleService = {
         }
       }
 
-      // Tính thời gian tối đa có thể xếp theo năng lực thực tế/ngày
-      // (không chỉ bám dailyTarget hiện tại để tránh warning giả)
       const dailyTargetMax = task.dailyTargetDuration ?? 120;
       const potentialDailyMax = Math.max(
         dailyTargetMax,
@@ -426,26 +298,11 @@ export const hybridScheduleService = {
 
         const isTeam = !!task.teamAssignment?.teamId;
         const isLeader = isTeam ? checkIsTeamLeader(task) : false;
-
-        let actionAdvice = "";
-        if (isTeam) {
-          if (isLeader) {
-            actionAdvice =
-              "Bạn là Trưởng nhóm (Leader/Owner), bạn có thể chỉnh sửa và gia hạn deadline cho công việc nhóm này.";
-          } else {
-            actionAdvice =
-              "Đây là công việc nhóm, thời gian deadline không đủ hoặc đã quá hạn. Vui lòng yêu cầu Chủ team (Trưởng nhóm) gia hạn deadline.";
-          }
-        } else {
-          actionAdvice =
-            "Đây là công việc cá nhân, bạn có thể tự chỉnh sửa hoặc gia hạn deadline trực tiếp.";
-        }
-
-        console.warn(
-          `[Schedule Warning] Task "${task.title}": ` +
-            `Cần ${requiredHours}h nhưng chỉ có thể xếp tối đa ${maxHours}h ` +
-            `trong ${daysLeft} ngày còn lại. Thiếu ${shortfallHours}h.`,
-        );
+        const actionAdvice = isTeam
+          ? isLeader
+            ? "Bạn là Trưởng nhóm (Leader/Owner), bạn có thể chỉnh sửa và gia hạn deadline cho công việc nhóm này."
+            : "Đây là công việc nhóm, thời gian deadline không đủ hoặc đã quá hạn. Vui lòng yêu cầu Chủ team (Trưởng nhóm) gia hạn deadline."
+          : "Đây là công việc cá nhân, bạn có thể tự chỉnh sửa hoặc gia hạn deadline trực tiếp.";
 
         warnings.push({
           taskId: String(task._id),
@@ -453,103 +310,43 @@ export const hybridScheduleService = {
           feasible: false,
           daysLeft,
           maxPossibleHours: maxHours,
-          requiredHours: requiredHours,
-          shortfallHours: shortfallHours,
+          requiredHours,
+          shortfallHours,
           message: `Không đủ thời gian: cần ${requiredHours}h nhưng chỉ còn ${daysLeft} ngày × ${dailyTargetMax / 60}h/ngày = ${maxHours}h (thiếu ${shortfallHours}h). ${actionAdvice}`,
         });
       }
     }
 
-    // 2. Lấy dữ liệu productivity từ lịch sử
-    const productivityAnalysis =
-      await userHabitRepository.analyzeProductivity(userId);
-
-    // Build productivity scores từ history
+    // 3. Build hourly productivity scores từ lịch sử hoàn thành
+    const allUserTasks = await taskRepository.listByUser({
+      userId: userObjectId,
+      page: 1,
+      limit: 1000,
+    });
     const completedTasksHistory: {
       hour: number;
       completed: boolean;
       duration: number;
     }[] = [];
 
-    // Lấy tasks đã hoàn thành để tính productivity
-    const allUserTasks = await taskRepository.listByUser({
-      userId: userObjectId,
-      page: 1,
-      limit: 1000,
-    });
     allUserTasks.items.forEach((task: any) => {
       if (task.scheduledTime?.start && task.scheduledTime?.end) {
-        const start = new Date(task.scheduledTime.start);
-        const hour = start.getHours();
-        const duration = task.estimatedDuration || 60;
         completedTasksHistory.push({
-          hour,
+          hour: new Date(task.scheduledTime.start).getHours(),
           completed: task.status === "completed" || task.status === "done",
-          duration,
+          duration: task.estimatedDuration || 60,
         });
       }
     });
-
     const productivityScores = productivityScorer.calculateHourlyScores(
       completedTasksHistory,
       30,
     );
 
-    const findOptimalSlotWithFallback = (
-      params: Omit<
-        Parameters<typeof slotFinder.findOptimalSlot>[0],
-        "taskDuration"
-      > & {
-        preferredDuration: number;
-        minDuration: number;
-        stepMinutes: number;
-      },
-    ) => {
-      const step = Math.max(1, Math.floor(params.stepMinutes));
-      const min = Math.max(1, Math.floor(params.minDuration));
-      let duration = Math.floor(params.preferredDuration);
-
-      while (duration >= min) {
-        const slot = slotFinder.findOptimalSlot({
-          taskDuration: duration,
-          preferredTimeOfDay: params.preferredTimeOfDay,
-          productivityScores: params.productivityScores,
-          busySlots: params.busySlots,
-          date: params.date,
-          workHours: params.workHours,
-          currentTime: params.currentTime,
-        });
-        if (slot) {
-          return { slot, duration };
-        }
-        duration -= step;
-      }
-
-      return { slot: null as any, duration: 0 };
-    };
-
-    const priorityWeight = (p: any): number => {
-      switch (String(p || "").toLowerCase()) {
-        case "urgent":
-          return 4;
-        case "high":
-        case "cao":
-          return 3;
-        case "medium":
-        case "trung bình":
-          return 2;
-        case "low":
-        case "thấp":
-          return 1;
-        default:
-          return 2;
-      }
-    };
-
     const dateOnlyStr = (d?: Date): string | null =>
       d ? toLocalDateStr(new Date(d)) : null;
 
-    // 3. AI chỉ phân tích HIGH-LEVEL (ngắn gọn)
+    // 4. AI high-level analysis (suggested order + difficulty)
     const taskDataForAI = tasks.map((t) => ({
       id: String(t._id),
       title: t.title,
@@ -579,25 +376,22 @@ Format JSON:
   "personalizationNote": "string"
 }`;
 
-    // Gọi AI (ngắn gọn, chỉ high-level)
-    const aiResult = await aiProvider.chat({
-      messages: [
-        {
-          role: "system",
-          content:
-            "You are a task analysis assistant. Reply in Vietnamese. Output valid JSON only.",
-        },
-        { role: "user", content: aiPrompt },
-      ],
-      temperature: 0.3,
-      maxTokens: 2000, // Giảm từ 8000 xuống 2000
-    });
-
     let aiAnalysis: any;
     try {
+      const aiResult = await aiProvider.chat({
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are a task analysis assistant. Reply in Vietnamese. Output valid JSON only.",
+          },
+          { role: "user", content: aiPrompt },
+        ],
+        temperature: 0.3,
+        maxTokens: 2000,
+      });
       aiAnalysis = JSON.parse(extractJson(aiResult.content || "{}"));
     } catch {
-      // Fallback nếu AI lỗi
       aiAnalysis = {
         suggestedOrder: taskDataForAI.map((t) => t.id),
         difficultyAnalysis: {},
@@ -605,109 +399,59 @@ Format JSON:
       };
     }
 
-    // 4. ALGORITHM SCHEDULING (backend xử lý)
+    // 5. Chuẩn bị khung ngày & lịch bận hiện có (scheduled tasks + active AI schedules)
     const startDate = new Date(input.startDate);
     const endDate = new Date(startDate);
-    endDate.setDate(endDate.getDate() + 7); // default 1 tuần
-
-    // Extend endDate to the latest deadline (if any) so scheduling doesn't miss days
-    // ✅ BUT: Strictly respect deadline - don't allow overflow
+    endDate.setDate(endDate.getDate() + 7);
     for (const t of tasks) {
       if (t.deadline) {
         const d = new Date(t.deadline);
-        if (d > endDate) {
-          endDate.setTime(d.getTime());
-        }
+        if (d > endDate) endDate.setTime(d.getTime());
       }
     }
-
-    // ✅ REMOVED: Overflow mode that allowed scheduling beyond deadline
-    // Now we strictly respect the deadline
     const hardEndDate = new Date(endDate);
 
-    // ⭐ NEW: Get scheduled tasks to avoid conflicts
-    // Exclude tasks that are being scheduled in this request
     const excludeTaskIds = input.taskIds.filter((id) =>
       Types.ObjectId.isValid(id),
     );
-
-    const scheduledTasks = await taskRepository.getScheduledTasks({
-      userId: userObjectId,
-      startDate,
-      endDate: hardEndDate,
-      excludeTaskIds, // Don't include tasks being scheduled
-    });
-
-    console.log(
-      `[Conflict Detection] Found ${scheduledTasks.length} scheduled tasks (excluding ${excludeTaskIds.length} tasks being scheduled)`,
+    const excludeSet = new Set(
+      excludeTaskIds.map((id) => String(new Types.ObjectId(id))),
     );
 
-    // Debug: Log scheduled tasks details
-    if (scheduledTasks.length > 0) {
-      console.log("[Conflict Detection] Scheduled tasks:");
-      scheduledTasks.forEach((t: any) => {
-        console.log(
-          `  - ${t.title}: ${t.scheduledTime?.start} to ${t.scheduledTime?.end} (status: ${t.status})`,
-        );
-      });
-    } else {
-      console.log("[Conflict Detection] No scheduled tasks found in database");
-      // Debug: Check if there are ANY scheduled tasks for this user
-      const allScheduledTasks = await taskRepository.listByUser({
+    const [scheduledTasks, activeSchedules, userRoutines] = await Promise.all([
+      taskRepository.getScheduledTasks({
         userId: userObjectId,
-        status: "scheduled" as any,
-        page: 1,
-        limit: 100,
-      });
-      console.log(
-        `[Conflict Detection] Total scheduled tasks in DB: ${allScheduledTasks.total}`,
-      );
-      if (allScheduledTasks.total > 0) {
-        console.log("[Conflict Detection] All scheduled tasks:");
-        allScheduledTasks.items.forEach((t: any) => {
-          console.log(
-            `  - ${t.title}: ${t.scheduledTime?.start} to ${t.scheduledTime?.end}`,
-          );
-        });
-      }
-    }
+        startDate,
+        endDate: hardEndDate,
+        excludeTaskIds,
+      }),
+      aiScheduleRepository.findAllActiveByUserId(userId),
+      DailyRoutine.find({ userId: userObjectId, isActive: true }),
+    ]);
 
-    // Convert scheduled tasks to busy slots by date
-    const existingBusySlotsByDate = new Map<string, TimeInterval[]>();
+    // scheduledBusySlotsByDate CHỈ chứa lịch công việc cụ thể (không chứa Routine)
+    // để mỗi task (cá nhân vs nhóm gắn linkedTeamIds) được áp luật Routine riêng biệt
+    const scheduledBusySlotsByDate = new Map<string, TimeInterval[]>();
+    const addScheduledBusy = (dateStr: string, slot: TimeInterval) => {
+      const list = scheduledBusySlotsByDate.get(dateStr) || [];
+      list.push(slot);
+      scheduledBusySlotsByDate.set(dateStr, list);
+    };
+
     for (const scheduledTask of scheduledTasks) {
       if (
         scheduledTask.scheduledTime?.start &&
         scheduledTask.scheduledTime?.end
       ) {
-        const taskDate = toLocalDateStr(
-          new Date(scheduledTask.scheduledTime.start),
-        );
-        const busySlot: TimeInterval = {
-          start: new Date(scheduledTask.scheduledTime.start),
-          end: new Date(scheduledTask.scheduledTime.end),
+        const s = new Date(scheduledTask.scheduledTime.start);
+        const e = new Date(scheduledTask.scheduledTime.end);
+        addScheduledBusy(toLocalDateStr(s), {
+          start: s,
+          end: e,
           taskId: String(scheduledTask._id),
-        };
-
-        if (!existingBusySlotsByDate.has(taskDate)) {
-          existingBusySlotsByDate.set(taskDate, []);
-        }
-        existingBusySlotsByDate.get(taskDate)!.push(busySlot);
+        });
       }
     }
-
-    const excludeSet = new Set(
-      excludeTaskIds
-        .filter((id) => Types.ObjectId.isValid(id))
-        .map((id) => String(new Types.ObjectId(id))),
-    );
-
-    const activeSchedules =
-      await aiScheduleRepository.findAllActiveByUserId(userId);
-
-    const userRoutines = await DailyRoutine.find({
-      userId: userObjectId,
-      isActive: true,
-    });
 
     for (const s of activeSchedules) {
       const days: any[] = Array.isArray((s as any).schedule)
@@ -716,67 +460,44 @@ Format JSON:
       for (const day of days) {
         const dayDate = String(day?.date ?? "").trim();
         if (!dayDate) continue;
-
-        const tasksArr: any[] = Array.isArray(day?.tasks) ? day.tasks : [];
-        for (const session of tasksArr) {
+        for (const session of Array.isArray(day?.tasks) ? day.tasks : []) {
           const taskId = String(session?.taskId ?? "").trim();
-          if (!taskId) continue;
-          if (excludeSet.has(taskId)) continue;
-
+          if (!taskId || excludeSet.has(taskId)) continue;
           if (String(session?.status ?? "") === "skipped") continue;
 
-          const suggestedTime = String(session?.suggestedTime ?? "");
-          const timeMatch = suggestedTime.match(
+          const timeMatch = String(session?.suggestedTime ?? "").match(
             /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})/,
           );
           if (!timeMatch) continue;
-
           const [, sh, sm, eh, em] = timeMatch;
           const sessionDate = new Date(`${dayDate}T00:00:00`);
           if (Number.isNaN(sessionDate.getTime())) continue;
 
           const start = new Date(sessionDate);
           start.setHours(parseInt(sh, 10), parseInt(sm, 10), 0, 0);
-
           const end = new Date(sessionDate);
           end.setHours(parseInt(eh, 10), parseInt(em, 10), 0, 0);
-
           if (end.getTime() <= start.getTime()) continue;
 
-          const existing = existingBusySlotsByDate.get(dayDate) || [];
-          existing.push({ start, end, taskId });
-          existingBusySlotsByDate.set(dayDate, existing);
+          addScheduledBusy(dayDate, { start, end, taskId });
         }
       }
     }
 
-    const schedule: any[] = [];
+    const schedule: SchedulePlanResult["schedule"] = [];
     const stats = {
       aiConflictsDetected: 0,
       autoRescheduled: 0,
       productivityOptimized: 0,
     };
 
-    // ── Strategy & distribution config ──
     const strategy = input.schedulingStrategy || "balanced";
     const distribution = input.distributionPattern || "adaptive";
-
+    const now = new Date();
     let currentDate = new Date(startDate);
     let sessionCounter = 0;
 
-    // ✅ Get current time once to pass to slot finder
-    const now = new Date();
-
-    // Track busy slots và daily scheduled time theo ngày
-    const busySlotsByDate = new Map<string, TimeInterval[]>();
     const dailyScheduledMinutesByTask = new Map<string, Map<string, number>>();
-
-    // Initialize busySlotsByDate with existing scheduled tasks
-    for (const [dateStr, slots] of existingBusySlotsByDate.entries()) {
-      busySlotsByDate.set(dateStr, [...slots]);
-    }
-
-    // Track remaining duration per task (minutes)
     const remainingMinutesByTaskId = new Map<string, number>();
     tasks.forEach((t: any) => {
       remainingMinutesByTaskId.set(
@@ -785,12 +506,9 @@ Format JSON:
       );
     });
 
-    // Lấy các task đã scheduled trước đó (preserve existing)
     const existingScheduledTasks = allUserTasks.items.filter(
       (task: any) => task.scheduledTime?.start && task.scheduledTime?.end,
     );
-
-    // Khởi tạo daily scheduled time từ existing tasks
     existingScheduledTasks.forEach((task: any) => {
       const dateStr = toLocalDateStr(new Date(task.scheduledTime.start));
       const duration = task.estimatedDuration || 60;
@@ -799,42 +517,34 @@ Format JSON:
       perTask.set(taskId, (perTask.get(taskId) || 0) + duration);
       dailyScheduledMinutesByTask.set(dateStr, perTask);
 
-      // ⭐ FIX: Only reduce remaining minutes if this task is NOT being scheduled in this request
-      const isBeingScheduled = input.taskIds.some(
-        (id) =>
-          Types.ObjectId.isValid(id) &&
-          String(new Types.ObjectId(id)) === taskId,
-      );
-
-      if (!isBeingScheduled && remainingMinutesByTaskId.has(taskId)) {
+      if (!excludeSet.has(taskId) && remainingMinutesByTaskId.has(taskId)) {
         remainingMinutesByTaskId.set(
           taskId,
           Math.max(0, (remainingMinutesByTaskId.get(taskId) || 0) - duration),
         );
       }
 
-      // Add vào busy slots (always add to avoid conflicts)
-      const existingBusy = busySlotsByDate.get(dateStr) || [];
-      existingBusy.push({
-        start: new Date(task.scheduledTime.start),
-        end: new Date(task.scheduledTime.end),
-        taskId: String(task._id),
-      });
-      busySlotsByDate.set(dateStr, existingBusy);
+      if (!excludeSet.has(taskId)) {
+        addScheduledBusy(dateStr, {
+          start: new Date(task.scheduledTime.start),
+          end: new Date(task.scheduledTime.end),
+          taskId,
+        });
+      }
     });
 
+    // 6. Vòng lặp lập lịch theo từng ngày
     while (currentDate <= hardEndDate) {
       const dateStr = toLocalDateStr(currentDate);
-      const daySchedule: any = {
+      const daySchedule: SchedulePlanResult["schedule"][number] = {
         day: getDayOfWeek(dateStr),
         date: dateStr,
         tasks: [],
       };
 
-      // Lấy busy slots của ngày này (từ các ngày trước đã schedule)
-      // + block toàn bộ thời gian ngoài availability của user trong ngày
-      // + block toàn bộ lịch sinh hoạt thường nhật (Daily Routines) của user trong ngày
-      const baseBusySlots = busySlotsByDate.get(dateStr) || [];
+      const dayScheduledBusySlots = [
+        ...(scheduledBusySlotsByDate.get(dateStr) || []),
+      ];
       const availableSlots = await freeTimeService.getAvailableSlotsForDate(
         userId,
         new Date(currentDate),
@@ -843,51 +553,8 @@ Format JSON:
         new Date(currentDate),
         availableSlots,
       );
+      const dynamicWorkHours = { start: 0, end: 24 };
 
-      // Convert user routines on this weekday to busy slots (lịch cá nhân)
-      const dayNum = currentDate.getDay() === 0 ? 7 : currentDate.getDay();
-      const routineBusySlots: TimeInterval[] = [];
-      for (const r of userRoutines) {
-        if (!r.daysOfWeek?.includes(dayNum)) continue;
-        if (r.excludedDates && r.excludedDates.includes(dateStr)) continue;
-        // Nếu thói quen cho phép chèn công việc (VD: Giờ làm việc tại nhà, Tự học), AI được phép xếp lịch vào đây
-        if (r.allowTaskOverlap) continue;
-
-        const [sh, sm] = (r.startTime || "")
-          .split(":")
-          .map((x) => parseInt(x, 10));
-        const [eh, em] = (r.endTime || "")
-          .split(":")
-          .map((x) => parseInt(x, 10));
-        if (isNaN(sh) || isNaN(sm) || isNaN(eh) || isNaN(em)) continue;
-
-        const rStart = new Date(currentDate);
-        rStart.setHours(sh, sm, 0, 0);
-        const rEnd = new Date(currentDate);
-        rEnd.setHours(eh, em, 0, 0);
-
-        if (rEnd.getTime() > rStart.getTime()) {
-          routineBusySlots.push({
-            start: rStart,
-            end: rEnd,
-            taskId: `ROUTINE_${r._id}`,
-          });
-        }
-      }
-
-      const existingBusySlots = [
-        ...baseBusySlots,
-        ...outsideAvailabilityBusySlots,
-        ...routineBusySlots,
-      ];
-      busySlotsByDate.set(dateStr, existingBusySlots);
-
-      const dynamicWorkHours = {
-        start: 0,
-        end: 24,
-      };
-
-      // Sort tasks: deadline gần hơn trước, sau đó priority cao hơn
       const baseOrder = (
         Array.isArray(aiAnalysis.suggestedOrder)
           ? aiAnalysis.suggestedOrder
@@ -909,33 +576,27 @@ Format JSON:
 
         const pa = priorityWeight(ta?.priority);
         const pb = priorityWeight(tb?.priority);
-        if (pa !== pb) return pb - pa;
-        return 0;
+        return pb - pa;
       });
 
-      // ── Helper: tính adaptive daily target cho 1 task vào ngày dateStr ──
       const computeAdaptiveDailyTarget = (
         task: any,
       ): { max: number; min: number } => {
         const baseMax = task.dailyTargetDuration ?? 180;
         const baseMin = task.dailyTargetMin ?? 60;
         const remaining = remainingMinutesByTaskId.get(String(task._id)) || 0;
-
         if (remaining <= 0) return { max: 0, min: 0 };
 
-        // ✅ Tôn trọng tuyệt đối mục tiêu user đã đặt cho task cá nhân.
-        // Khi user nhập rõ estimatedDuration + dailyTargetDuration thì không boost/adaptive.
         const meta = estimationMetaMap.get(String(task._id));
-        const isTeamTaskEarly = !!task.teamAssignment?.teamId;
+        const isTeamTask = !!task.teamAssignment?.teamId;
         const dailyTargetIsUserDefined =
-          !isTeamTaskEarly &&
+          !isTeamTask &&
           Number(task.dailyTargetDuration) > 0 &&
           !(meta?.estimatedFields ?? []).includes("dailyTargetDuration");
         if (dailyTargetIsUserDefined) {
           return { max: baseMax, min: baseMin };
         }
 
-        // Tính số ngày còn lại đến deadline
         const deadlineStr = task.deadline
           ? toLocalDateStr(new Date(task.deadline))
           : null;
@@ -950,19 +611,13 @@ Format JSON:
             )
           : 7;
 
-        const isTeamTask = !!task.teamAssignment;
-        const absoluteMax = isTeamTask ? 480 : 360; // team: 8h, cá nhân: 6h
-        const teamMinDaily = isTeamTask ? 120 : 0; // team task: tối thiểu 2h/ngày
+        const absoluteMax = isTeamTask ? 480 : 360;
+        const teamMinDaily = isTeamTask ? 120 : 0;
 
         if (distribution === "adaptive") {
-          // Adaptive: base demand từ remaining / remainingDays
           const demandPerDay = remaining / remainingDaysToDeadline;
           const pressureRatio = demandPerDay / Math.max(1, baseMax);
-
-          // Nếu đang bị trễ tiến độ (pressure > 1), tăng mạnh target để catch up
           const catchUpBoost = pressureRatio > 1 ? pressureRatio : 1;
-
-          // Mục tiêu max hôm nay = demand + buffer + pressure boost
           const adaptiveTarget = demandPerDay * 1.25 * catchUpBoost;
           const adaptiveMax = clamp(
             roundToNearest5(Math.max(adaptiveTarget, baseMax, teamMinDaily)),
@@ -980,8 +635,9 @@ Format JSON:
             adaptiveMax,
           );
           return { max: adaptiveMax, min: adaptiveMin };
-        } else if (distribution === "front-load") {
-          // Front-load: ngày đầu 1.5x, giảm dần
+        }
+
+        if (distribution === "front-load") {
           const dayIndex = Math.ceil(
             (new Date(dateStr).getTime() -
               new Date(toLocalDateStr(startDate)).getTime()) /
@@ -989,7 +645,7 @@ Format JSON:
           );
           const totalDays = remainingDaysToDeadline + dayIndex;
           const progressRatio = totalDays > 0 ? dayIndex / totalDays : 0;
-          const frontLoadMultiplier = 1.5 - progressRatio; // 1.5x đầu → 0.5x cuối
+          const frontLoadMultiplier = 1.5 - progressRatio;
           const adjustedMax = clamp(
             roundToNearest5(
               Math.max(baseMax * frontLoadMultiplier, teamMinDaily, baseMax),
@@ -1004,7 +660,7 @@ Format JSON:
           );
           return { max: adjustedMax, min: adjustedMin };
         }
-        // "even" - giữ nguyên nhưng vẫn ép minimum cho team task
+
         const evenMax = clamp(
           roundToNearest5(Math.max(baseMax, teamMinDaily)),
           isTeamTask ? 60 : 30,
@@ -1026,13 +682,9 @@ Format JSON:
           remainingMinutesByTaskId.get(String(task._id)) || 0;
         if (remainingForTask <= 0) return;
 
-        // Respect task-level startAt (bao gồm teamAssignment.startAt)
         const taskStartDateStr = getTaskStartDateStr(task);
-        if (taskStartDateStr && dateStr < taskStartDateStr) {
-          return;
-        }
+        if (taskStartDateStr && dateStr < taskStartDateStr) return;
 
-        // ✅ STRICT DEADLINE CHECK: Skip nếu đã qua deadline (không có allowAfterDeadline)
         if (
           task.deadline &&
           dateStr > toLocalDateStr(new Date(task.deadline))
@@ -1040,7 +692,6 @@ Format JSON:
           return;
         }
 
-        // ── Adaptive daily target thay vì cố định ──
         const { max: dailyTargetMax, min: dailyTargetMin } =
           computeAdaptiveDailyTarget(task);
 
@@ -1048,9 +699,8 @@ Format JSON:
           aiAnalysis.difficultyAnalysis?.[String(task._id)] ||
           aiAnalysis.difficultyAnalysis?.[String(task.id)] ||
           "medium";
-        const requiresFocus = difficulty === "hard";
-
-        const preferredTimeOfDay = requiresFocus ? "morning" : undefined;
+        const preferredTimeOfDay =
+          difficulty === "hard" ? "morning" : undefined;
         const stepMinutes = 15;
         const minChunkMinutes = 15;
 
@@ -1064,8 +714,6 @@ Format JSON:
             new Map<string, number>();
           const scheduledToday = mapForDay.get(String(task._id)) || 0;
 
-          // Nếu user đã tự đặt dailyTargetDuration cho task cá nhân → tôn trọng
-          // tuyệt đối, KHÔNG cho fillAvailable vượt qua mục tiêu user đặt.
           const metaForCap = estimationMetaMap.get(String(task._id));
           const userDefinedCap =
             !task.teamAssignment?.teamId &&
@@ -1080,9 +728,7 @@ Format JSON:
           const effectiveDailyMax =
             mode === "fillAvailable" ? hardDailyCap : dailyTargetMax;
 
-          if (mode === "reachMin" && scheduledToday >= dailyTargetMin) {
-            break;
-          }
+          if (mode === "reachMin" && scheduledToday >= dailyTargetMin) break;
           if (
             (mode === "fillMax" || mode === "fillAvailable") &&
             scheduledToday >= effectiveDailyMax
@@ -1100,46 +746,75 @@ Format JSON:
             0,
             dailyTargetMin - scheduledToday,
           );
-
           let preferredDuration =
             mode === "reachMin"
               ? Math.min(remainingToMinToday, remainingToMaxToday)
               : remainingToMaxToday;
-
           preferredDuration = Math.min(preferredDuration, remainingForTaskNow);
           if (preferredDuration <= 0) break;
 
-          const { slot: optimalSlot, duration: actualDuration } =
+          // Tính ràng buộc slot riêng cho từng task (tôn trọng Routine linkedTeamIds!)
+          const constraints = buildTaskSlotConstraintsForDate({
+            date: new Date(currentDate),
+            dateStr,
+            task,
+            scheduledBusySlots: dayScheduledBusySlots,
+            outsideAvailabilityBusySlots,
+            userRoutines,
+          });
+
+          let usedTeamRoutineWindow = constraints.matchedRoutineTitles.length > 0;
+          let activeBusySlots = constraints.primaryBusySlots;
+
+          let { slot: optimalSlot, duration: actualDuration } =
             findOptimalSlotWithFallback({
               preferredDuration,
               minDuration: Math.min(minChunkMinutes, preferredDuration),
               stepMinutes,
               preferredTimeOfDay,
               productivityScores,
-              busySlots: existingBusySlots,
+              busySlots: activeBusySlots,
               date: new Date(currentDate),
               workHours: dynamicWorkHours,
-              bufferMinutes: 15, // 15 phút nghỉ giữa các task
-              currentTime: now, // ✅ Pass current time to skip past slots
+              bufferMinutes: 15,
+              currentTime: now,
             });
 
-          if (!optimalSlot || actualDuration <= 0) {
-            break;
+          // Nếu task nhóm có gắn Routine nhưng khung giờ làm đã kín → fallback sang giờ rảnh
+          if (
+            (!optimalSlot || actualDuration <= 0) &&
+            constraints.matchedRoutineTitles.length > 0
+          ) {
+            usedTeamRoutineWindow = false;
+            activeBusySlots = constraints.fallbackBusySlots;
+            const fallbackResult = findOptimalSlotWithFallback({
+              preferredDuration,
+              minDuration: Math.min(minChunkMinutes, preferredDuration),
+              stepMinutes,
+              preferredTimeOfDay,
+              productivityScores,
+              busySlots: activeBusySlots,
+              date: new Date(currentDate),
+              workHours: dynamicWorkHours,
+              bufferMinutes: 15,
+              currentTime: now,
+            });
+            optimalSlot = fallbackResult.slot;
+            actualDuration = fallbackResult.duration;
           }
+
+          if (!optimalSlot || actualDuration <= 0) break;
 
           const intendedEnd = new Date(
             optimalSlot.start.getTime() + actualDuration * 60 * 1000,
           );
-
-          const newTaskInterval: TimeInterval = {
-            start: optimalSlot.start,
-            end: intendedEnd,
-            taskId: String(task._id),
-          };
-
           const conflict = intervalScheduler.checkConflict(
-            newTaskInterval,
-            existingBusySlots,
+            {
+              start: optimalSlot.start,
+              end: intendedEnd,
+              taskId: String(task._id),
+            },
+            activeBusySlots,
           );
 
           let finalSlot = optimalSlot;
@@ -1168,32 +843,37 @@ Format JSON:
 
           const hour = finalSlot.start.getHours();
           const prodScore = productivityScores.get(hour)?.score || 0.5;
+          const sessionId = `session_${++sessionCounter}_${String(task._id)}_${dateStr}`;
 
-          const sessionId = `session_${++sessionCounter}_${String(
-            task._id,
-          )}_${dateStr}`;
+          const reasonText = rescheduled
+            ? "Tự động dời do trùng lịch"
+            : usedTeamRoutineWindow && constraints.matchedRoutineTitles[0]
+              ? `Khung "${constraints.matchedRoutineTitles[0]}" · hiệu suất ${(prodScore * 100).toFixed(0)}%`
+              : `Giờ làm việc hiệu quả (${(prodScore * 100).toFixed(0)}%)`;
+
           daySchedule.tasks.push({
             sessionId,
             taskId: String(task._id),
             title: task.title,
             priority: task.priority || "medium",
             suggestedTime: formatTimeRange(finalSlot.start, finalSlot.end),
-            reason: rescheduled
-              ? "Tự động dời do trùng lịch"
-              : `Giờ làm việc hiệu quả (${(prodScore * 100).toFixed(0)}%)`,
+            reason: reasonText,
             createSubtask: true,
             algorithmUsed: rescheduled
               ? "interval-scheduler"
-              : "productivity-optimized",
+              : usedTeamRoutineWindow
+                ? "team-routine-matched"
+                : "productivity-optimized",
             productivityScore: prodScore,
           });
 
-          existingBusySlots.push({
+          // Chỉ ghi vào lịch bận thực tế của ngày (không ghi đè luật Routine của task khác)
+          dayScheduledBusySlots.push({
             start: finalSlot.start,
             end: finalSlot.end,
             taskId: String(task._id),
           });
-          busySlotsByDate.set(dateStr, existingBusySlots);
+          scheduledBusySlotsByDate.set(dateStr, dayScheduledBusySlots);
 
           const scheduledMinutes =
             (finalSlot.end.getTime() - finalSlot.start.getTime()) / (1000 * 60);
@@ -1208,68 +888,48 @@ Format JSON:
       };
 
       if (strategy === "sequential") {
-        // Sequential: hoàn thành 1 task trước rồi mới đến task kế tiếp
-        // Chỉ schedule task đầu tiên chưa hoàn thành (theo priority order)
         for (const taskId of sortedTaskIds) {
-          const remaining = remainingMinutesByTaskId.get(taskId) || 0;
-          if (remaining <= 0) continue;
+          if ((remainingMinutesByTaskId.get(taskId) || 0) <= 0) continue;
           const task = tasks.find((t) => String(t._id) === taskId);
           if (!task) continue;
-          // Dồn hết thời gian cho task này trong ngày
           await scheduleTaskChunksForDay(task, "fillMax");
-          break; // Chỉ 1 task/ngày trong sequential mode
+          break;
         }
       } else {
-        // Parallel / Balanced: làm nhiều task trong ngày
-        // Phase 1: reach min for each task (in priority order)
         for (const taskId of sortedTaskIds) {
           const task = tasks.find((t) => String(t._id) === taskId);
-          if (!task) continue;
-          await scheduleTaskChunksForDay(task, "reachMin");
+          if (task) await scheduleTaskChunksForDay(task, "reachMin");
         }
-
-        // Phase 2: fill toward max if still have time available
         for (const taskId of sortedTaskIds) {
           const task = tasks.find((t) => String(t._id) === taskId);
-          if (!task) continue;
-          await scheduleTaskChunksForDay(task, "fillMax");
+          if (task) await scheduleTaskChunksForDay(task, "fillMax");
         }
-
-        // Phase 3: nếu trong ngày vẫn còn khoảng trống, dồn thêm task để lấp ngày
-        // trước khi chuyển sang ngày tiếp theo (không vượt hard cap/ngày của task)
         for (const taskId of sortedTaskIds) {
           const task = tasks.find((t) => String(t._id) === taskId);
-          if (!task) continue;
-          await scheduleTaskChunksForDay(task, "fillAvailable");
+          if (task) await scheduleTaskChunksForDay(task, "fillAvailable");
         }
       }
 
-      // Always push the day to avoid missing days in UI
       schedule.push(daySchedule);
-
-      // Stop early if all tasks are fully scheduled
       const stillRemaining = Array.from(remainingMinutesByTaskId.values()).some(
         (v) => v > 0,
       );
-      if (!stillRemaining) {
-        break;
-      }
+      if (!stillRemaining) break;
 
-      // Next day
       currentDate.setDate(currentDate.getDate() + 1);
     }
 
+    // 7. Tổng hợp cảnh báo các task còn thiếu giờ
     const remainingItems = tasks
       .map((t: any) => {
         const remaining = remainingMinutesByTaskId.get(String(t._id)) || 0;
         const isTeam = !!t.teamAssignment?.teamId;
-        const isLeader = isTeam ? checkIsTeamLeader(t) : false;
         return {
           id: String(t._id),
           title: String(t.title || ""),
           remaining,
           isTeam,
-          isLeader,
+          isLeader: isTeam ? checkIsTeamLeader(t) : false,
         };
       })
       .filter((x) => x.remaining > 0);
@@ -1277,102 +937,42 @@ Format JSON:
     const remainingSummary = remainingItems
       .map((x) => {
         if (x.isTeam) {
-          if (x.isLeader) {
-            return `[Việc nhóm] "${x.title}": còn thiếu ${x.remaining} phút (Bạn là Trưởng nhóm, có thể chỉnh sửa/gia hạn deadline)`;
-          } else {
-            return `[Việc nhóm] "${x.title}": còn thiếu ${x.remaining} phút (Thời gian deadline đã quá hạn/không đủ, yêu cầu Chủ team gia hạn deadline)`;
-          }
-        } else {
-          return `[Việc cá nhân] "${x.title}": còn thiếu ${x.remaining} phút (Bạn có thể tự chỉnh sửa hoặc gia hạn deadline trực tiếp)`;
+          return x.isLeader
+            ? `[Việc nhóm] "${x.title}": còn thiếu ${x.remaining} phút (Bạn là Trưởng nhóm, có thể chỉnh sửa/gia hạn deadline)`
+            : `[Việc nhóm] "${x.title}": còn thiếu ${x.remaining} phút (Thời gian deadline đã quá hạn/không đủ, yêu cầu Chủ team gia hạn deadline)`;
         }
+        return `[Việc cá nhân] "${x.title}": còn thiếu ${x.remaining} phút (Bạn có thể tự chỉnh sửa hoặc gia hạn deadline trực tiếp)`;
       })
       .join("; ");
 
-    // Ensure all remaining unfulfilled tasks are present in warnings
     remainingItems.forEach((x) => {
-      const alreadyWarned = warnings.some((w) => w.taskId === x.id);
-      if (!alreadyWarned) {
-        let actionAdvice = "";
-        if (x.isTeam) {
-          if (x.isLeader) {
-            actionAdvice =
-              "Bạn là Trưởng nhóm (Leader/Owner), bạn có thể chỉnh sửa và gia hạn deadline cho công việc nhóm này.";
-          } else {
-            actionAdvice =
-              "Thời gian deadline đã quá hạn hoặc không đủ, yêu cầu Chủ team (Trưởng nhóm) gia hạn deadline.";
-          }
-        } else {
-          actionAdvice =
-            "Đối với công việc cá nhân, bạn có thể tự chỉnh sửa hoặc gia hạn deadline trực tiếp.";
-        }
+      if (warnings.some((w) => w.taskId === x.id)) return;
+      const actionAdvice = x.isTeam
+        ? x.isLeader
+          ? "Bạn là Trưởng nhóm (Leader/Owner), bạn có thể chỉnh sửa và gia hạn deadline cho công việc nhóm này."
+          : "Thời gian deadline đã quá hạn hoặc không đủ, yêu cầu Chủ team (Trưởng nhóm) gia hạn deadline."
+        : "Đối với công việc cá nhân, bạn có thể tự chỉnh sửa hoặc gia hạn deadline trực tiếp.";
 
-        warnings.push({
-          taskId: x.id,
-          title: x.title,
-          feasible: false,
-          daysLeft: 1,
-          maxPossibleHours: 0,
-          requiredHours: parseFloat((x.remaining / 60).toFixed(1)),
-          shortfallHours: parseFloat((x.remaining / 60).toFixed(1)),
-          message: `Không đủ thời gian rảnh trước deadline (còn thiếu ${x.remaining} phút). ${actionAdvice}`,
-        });
-      }
-    });
-
-    // VALIDATION: Kiểm tra tổng thời gian và dailyTargetMax
-    tasks.forEach((task: any) => {
-      const taskId = String(task._id);
-      const expected = task.estimatedDuration || 0;
-      const scheduled =
-        (task.estimatedDuration || 0) -
-        (remainingMinutesByTaskId.get(taskId) || 0);
-      const diff = Math.abs(expected - scheduled);
-
-      if (diff > 5 && expected > 0) {
-        console.warn(
-          `[Hybrid Schedule] Task "${task.title}": Expected ${expected}min, scheduled ${scheduled}min (remaining: ${remainingMinutesByTaskId.get(taskId) || 0}min)`,
-        );
-      }
-
-      // Kiểm tra dailyTargetMax
-      const dailyMax = task.dailyTargetDuration || 180;
-      schedule.forEach((day: any) => {
-        day.tasks.forEach((t: any) => {
-          if (String(t.taskId) === taskId) {
-            const timeMatch = String(t.suggestedTime).match(
-              /(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})/,
-            );
-            if (timeMatch) {
-              const startHour = parseInt(timeMatch[1], 10);
-              const startMinute = parseInt(timeMatch[2], 10);
-              const endHour = parseInt(timeMatch[3], 10);
-              const endMinute = parseInt(timeMatch[4], 10);
-              const sessionDuration =
-                endHour * 60 + endMinute - (startHour * 60 + startMinute);
-
-              if (sessionDuration > dailyMax + 5) {
-                // +5 phút tolerance
-                console.warn(
-                  `[Hybrid Schedule] Task "${task.title}" on ${day.date}: Session ${sessionDuration}min exceeds dailyTargetMax ${dailyMax}min`,
-                );
-              }
-            }
-          }
-        });
+      warnings.push({
+        taskId: x.id,
+        title: x.title,
+        feasible: false,
+        daysLeft: 1,
+        maxPossibleHours: 0,
+        requiredHours: parseFloat((x.remaining / 60).toFixed(1)),
+        shortfallHours: parseFloat((x.remaining / 60).toFixed(1)),
+        message: `Không đủ thời gian rảnh trước deadline (còn thiếu ${x.remaining} phút). ${actionAdvice}`,
       });
     });
 
-    // ✅ FIX 1: Lọc bỏ ngày rỗng VÀ ngày vượt deadline của tất cả tasks
     const latestDeadline = tasks.reduce((max: string | null, t: any) => {
       if (!t.deadline) return max;
       const d = toLocalDateStr(new Date(t.deadline));
       return !max || d > max ? d : max;
     }, null);
 
-    const filteredSchedule = schedule.filter((day: any) => {
-      // Giữ ngày có task
+    const filteredSchedule = schedule.filter((day) => {
       if (day.tasks.length > 0) return true;
-      // Bỏ ngày rỗng sau deadline
       if (latestDeadline && day.date > latestDeadline) return false;
       return true;
     });
@@ -1401,7 +1001,7 @@ Format JSON:
   },
 
   /**
-   * Reschedule task bị miss - dùng algorithm không cần AI
+   * Reschedule task bị miss - dùng algorithm + lịch bận & Routine linkedTeamIds thực tế
    */
   smartReschedule: async (
     userId: string,
@@ -1413,26 +1013,44 @@ Format JSON:
     alternativeSlots: { start: Date; end: Date; score: number }[];
     advice: string;
   }> => {
-    // 1. Lấy task info
+    const userObjectId = new Types.ObjectId(userId);
     const task = await taskRepository.findByIdForUser({
       taskId,
-      userId: new Types.ObjectId(userId),
+      userId: userObjectId,
     });
-
     if (!task) throw new Error("TASK_NOT_FOUND");
 
-    // 2. Lấy busy slots từ bây giờ đến deadline
-    const now = new Date();
+    const now = fromTime && !Number.isNaN(fromTime.getTime()) ? fromTime : new Date();
     const deadline =
       task.deadline || new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
 
-    // 3. Find free slots
+    const [scheduledTasks, userRoutines] = await Promise.all([
+      taskRepository.getScheduledTasks({
+        userId: userObjectId,
+        startDate: now,
+        endDate: deadline,
+        excludeTaskIds: [taskId],
+      }),
+      DailyRoutine.find({ userId: userObjectId, isActive: true }),
+    ]);
+
+    const scheduledByDate = new Map<string, TimeInterval[]>();
+    for (const st of scheduledTasks) {
+      if (st.scheduledTime?.start && st.scheduledTime?.end) {
+        const s = new Date(st.scheduledTime.start);
+        const e = new Date(st.scheduledTime.end);
+        const key = toLocalDateStr(s);
+        const list = scheduledByDate.get(key) || [];
+        list.push({ start: s, end: e, taskId: String(st._id) });
+        scheduledByDate.set(key, list);
+      }
+    }
+
     const freeSlots: any[] = [];
     let currentDate = new Date(now);
 
     while (currentDate <= deadline && freeSlots.length < 5) {
-      // TODO: Get actual busy slots from repository
-      const busySlots: TimeInterval[] = []; // Placeholder
+      const dateStr = toLocalDateStr(currentDate);
       const availableSlots = await freeTimeService.getAvailableSlotsForDate(
         userId,
         new Date(currentDate),
@@ -1441,23 +1059,35 @@ Format JSON:
         new Date(currentDate),
         availableSlots,
       );
-      const constrainedBusySlots = [
-        ...busySlots,
-        ...outsideAvailabilityBusySlots,
-      ];
+      const constraints = buildTaskSlotConstraintsForDate({
+        date: new Date(currentDate),
+        dateStr,
+        task,
+        scheduledBusySlots: scheduledByDate.get(dateStr) || [],
+        outsideAvailabilityBusySlots,
+        userRoutines,
+      });
 
-      const slots = slotFinder.findFreeSlots({
-        busySlots: constrainedBusySlots,
+      let slots = slotFinder.findFreeSlots({
+        busySlots: constraints.primaryBusySlots,
         date: new Date(currentDate),
         minDuration: task.estimatedDuration || 60,
         workHours: { start: 0, end: 24 },
       });
 
+      if (slots.length === 0 && constraints.matchedRoutineTitles.length > 0) {
+        slots = slotFinder.findFreeSlots({
+          busySlots: constraints.fallbackBusySlots,
+          date: new Date(currentDate),
+          minDuration: task.estimatedDuration || 60,
+          workHours: { start: 0, end: 24 },
+        });
+      }
+
       freeSlots.push(...slots);
       currentDate.setDate(currentDate.getDate() + 1);
     }
 
-    // 4. Score và rank slots
     const scoredSlots = freeSlots
       .map((slot) => ({
         start: slot.start,
@@ -1467,7 +1097,6 @@ Format JSON:
       .sort((a, b) => b.score - a.score)
       .slice(0, 3);
 
-    // 5. Check conflict cho slot đầu tiên
     const bestSlot = scoredSlots[0];
     if (!bestSlot) {
       return {
@@ -1490,616 +1119,3 @@ Format JSON:
     };
   },
 };
-
-// Helper functions
-function getDayOfWeek(dateStr: string): string {
-  const days = [
-    "Chủ Nhật",
-    "Thứ Hai",
-    "Thứ Ba",
-    "Thứ Tư",
-    "Thứ Năm",
-    "Thứ Sáu",
-    "Thứ Bảy",
-  ];
-  const date = new Date(`${dateStr}T00:00:00`);
-  return days[date.getDay()];
-}
-
-function formatTimeRange(start: Date, end: Date): string {
-  const formatTime = (d: Date) =>
-    `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-  return `${formatTime(start)} - ${formatTime(end)}`;
-}
-
-function toLocalDateStr(date: Date): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
-function isValidDateValue(value: unknown): value is Date | string | number {
-  if (value === undefined || value === null) return false;
-  const date = new Date(value as any);
-  return !Number.isNaN(date.getTime());
-}
-
-function roundToNearest5(value: number): number {
-  return Math.round(value / 5) * 5;
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-function getTaskStartDateStr(task: any): string | null {
-  const rawStartAt = task?.startAt ?? task?.teamAssignment?.startAt;
-  if (!isValidDateValue(rawStartAt)) return null;
-  return toLocalDateStr(new Date(rawStartAt));
-}
-
-// ───── Estimation cache helpers ─────
-function estimationCacheKey(
-  userId: string,
-  taskTitle: string,
-  deadline: string | null,
-  description: string,
-): string {
-  const raw = `${userId}|${taskTitle}|${deadline ?? ""}|${description}`;
-  return `est:${createHash("sha256").update(raw).digest("hex").slice(0, 24)}`;
-}
-
-async function getCachedEstimation(
-  key: string,
-): Promise<{ difficulty: string; multiplier: number } | null> {
-  try {
-    const redis = getRedis();
-    const raw = await redis.get(key);
-    if (!raw) return null;
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
-
-async function setCachedEstimation(
-  key: string,
-  data: { difficulty: string; multiplier: number },
-): Promise<void> {
-  try {
-    const redis = getRedis();
-    await redis.set(key, JSON.stringify(data), "EX", 86400); // 24h TTL
-  } catch {
-    // silently fail
-  }
-}
-
-// ───── Team assignee profile resolver ─────
-interface AssigneeProfile {
-  teamType?: "student" | "company";
-  industryCode?: string;
-  industryLabel?: string;
-  positionCode?: string;
-  positionLabel?: string;
-  levelCode?: string;
-  levelLabel?: string;
-  /** Hệ số năng lực: <1 nhanh hơn, >1 chậm hơn middle=1 */
-  levelMultiplier: number;
-}
-
-type PersonalizationInsight = {
-  multiplier: number;
-  sampleSize: number;
-  avgRatio: number;
-};
-
-const HISTORY_ADJUSTMENT_WEIGHT = 0.35;
-const HISTORY_MIN_MULTIPLIER = 0.85;
-const HISTORY_MAX_MULTIPLIER = 1.2;
-
-const INDUSTRY_COMPLEX_KEYWORDS: Record<string, RegExp> = {
-  it_software:
-    /design|implement|refactor|research|architecture|optimize|integration|migrate|deploy|testing|security|analysis|database|api|microservice|scalability/,
-  marketing:
-    /campaign|branding|funnel|ab testing|performance ads|insight|positioning|kpi|strategy|influencer/,
-  design:
-    /wireframe|prototype|user flow|design system|accessibility|interaction|usability|visual identity|journey/,
-  finance:
-    /forecast|audit|compliance|reconciliation|cash flow|budgeting|risk model|tax|financial model/,
-  sales:
-    /pipeline|negotiation|proposal|enterprise deal|quarterly target|territory plan|upsell|cross-sell/,
-  hr: /org design|competency framework|performance review|retention plan|workforce planning|policy design/,
-  education:
-    /curriculum|assessment rubric|learning outcome|research methodology|accreditation|thesis|pedagogy/,
-  healthcare:
-    /clinical protocol|diagnostic|treatment plan|compliance|patient safety|evidence review|triage/,
-  engineering:
-    /structural analysis|simulation|cad|quality assurance|safety standard|integration test|commissioning/,
-  content_media:
-    /editorial plan|storyboard|long-form|fact-check|content strategy|series production|media plan/,
-  legal:
-    /contract review|litigation|compliance|legal research|due diligence|regulatory|dispute resolution/,
-};
-
-const INDUSTRY_SIMPLE_KEYWORDS: Record<string, RegExp> = {
-  it_software: /fix|update|change|rename|remove|delete|add|config|setup/,
-  marketing:
-    /caption|post|hashtag|asset resize|brief update|report export|schedule post/,
-  design: /resize|export|color tweak|font change|crop|minor edit/,
-  finance: /data entry|invoice update|voucher|statement upload|format sheet/,
-  sales: /follow up|lead import|crm update|meeting note|quote update/,
-  hr: /cv screening|interview note|attendance update|policy reminder/,
-  education: /slide update|quiz upload|assignment post|class note/,
-  healthcare: /appointment update|record update|form submit|follow up call/,
-  engineering: /drawing update|material list|site note|checklist update/,
-  content_media: /proofread|thumbnail change|caption edit|publish update/,
-  legal: /document format|clause update|template fill|filing update/,
-};
-
-function getKeywordMultiplier(text: string, industryCode?: string): number {
-  const genericComplex =
-    /design|implement|refactor|research|architecture|optimize|integration|migrate|deploy|testing|security|analysis/;
-  const genericSimple =
-    /fix|update|change|rename|remove|delete|add|config|setup/;
-
-  const industryComplex = industryCode
-    ? INDUSTRY_COMPLEX_KEYWORDS[industryCode]
-    : undefined;
-  const industrySimple = industryCode
-    ? INDUSTRY_SIMPLE_KEYWORDS[industryCode]
-    : undefined;
-
-  if (industryComplex?.test(text) || genericComplex.test(text)) return 1.15;
-  if (industrySimple?.test(text) || genericSimple.test(text)) return 0.85;
-  return 1.0;
-}
-
-/**
- * Các ngành có tỷ trọng việc tay/gặp mặt trực tiếp cao → AI hỗ trợ ít hơn.
- * Các ngành khác mặc định được coi là knowledge work trên máy tính,
- * thời gian hoàn thành giảm nhờ AI (Cursor/Copilot/ChatGPT/Gemini...).
- */
-const MANUAL_INTENSIVE_INDUSTRIES = new Set<string>([
-  "construction",
-  "manufacturing",
-  "logistics",
-  "retail_store",
-  "food_service",
-  "agriculture",
-  "beauty",
-  "driver",
-]);
-
-/**
- * Hệ số điều chỉnh thời đại AI.
- * - Công việc knowledge work (code/thiết kế/viết/phân tích/marketing/finance/hr/legal/
- *   design/content...) được AI tăng tốc đáng kể → nhân 0.6.
- * - Công việc chân tay / gặp mặt trực tiếp → giữ 1.0 (AI không thay thế được).
- * Có thể override bằng env AI_ERA_KNOWLEDGE_FACTOR (0.3 - 1.0).
- */
-function getAiEraMultiplier(industryCode?: string): number {
-  if (industryCode && MANUAL_INTENSIVE_INDUSTRIES.has(industryCode)) return 1.0;
-  const raw = Number(process.env.AI_ERA_KNOWLEDGE_FACTOR);
-  if (Number.isFinite(raw) && raw >= 0.3 && raw <= 1.0) return raw;
-  return 0.6;
-}
-
-async function getPersonalizationInsight(
-  assigneeId?: string,
-): Promise<PersonalizationInsight | null> {
-  if (!assigneeId || !Types.ObjectId.isValid(assigneeId)) return null;
-
-  try {
-    const history = await taskRepository.listByUser({
-      userId: new Types.ObjectId(assigneeId),
-      status: "completed",
-      page: 1,
-      limit: 50,
-    });
-
-    const completedTasks = [...history.items]
-      .filter(
-        (t: any) =>
-          Number(t.estimatedDuration) > 0 &&
-          t.createdAt &&
-          t.updatedAt &&
-          !t.isArchived,
-      )
-      .sort(
-        (a: any, b: any) =>
-          new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
-      );
-
-    const ratios: number[] = [];
-    for (const t of completedTasks) {
-      const estimated = Number(t.estimatedDuration || 0);
-      if (estimated < 30) continue;
-
-      const actualMinutes = Math.max(
-        5,
-        Math.floor(
-          (new Date(t.updatedAt).getTime() - new Date(t.createdAt).getTime()) /
-            (1000 * 60),
-        ),
-      );
-
-      const ratio = clamp(actualMinutes / estimated, 0.6, 1.8);
-      ratios.push(ratio);
-      if (ratios.length >= 10) break;
-    }
-
-    if (ratios.length < 5) return null;
-
-    const avgRatio = ratios.reduce((sum, r) => sum + r, 0) / ratios.length;
-    const multiplier = clamp(
-      1 + (avgRatio - 1) * HISTORY_ADJUSTMENT_WEIGHT,
-      HISTORY_MIN_MULTIPLIER,
-      HISTORY_MAX_MULTIPLIER,
-    );
-
-    return {
-      multiplier,
-      sampleSize: ratios.length,
-      avgRatio: parseFloat(avgRatio.toFixed(2)),
-    };
-  } catch (err: any) {
-    console.warn(
-      `[Estimation] personalization insight failed: ${err?.message || err}`,
-    );
-    return null;
-  }
-}
-
-async function resolveAssigneeProfile(task: any): Promise<AssigneeProfile> {
-  const teamId = task?.teamAssignment?.teamId;
-  const assigneeId = task?.teamAssignment?.assigneeId;
-  if (!teamId || !assigneeId) {
-    return { levelMultiplier: 1.0 };
-  }
-
-  try {
-    const team = await Team.findById(teamId).lean<any>().exec();
-    if (!team) return { levelMultiplier: 1.0 };
-
-    const member = (team.members || []).find(
-      (m: any) => String(m.userId) === String(assigneeId),
-    );
-    if (!member) return { levelMultiplier: 1.0 };
-
-    const industry = getIndustry(team.industry);
-    const position = getPosition(team.industry, member.position);
-    const levelInfo = member.level
-      ? LEVELS[member.level as keyof typeof LEVELS]
-      : undefined;
-
-    return {
-      teamType: team.teamType,
-      industryCode: team.industry,
-      industryLabel: industry?.label,
-      positionCode: member.position,
-      positionLabel: position?.label,
-      levelCode: member.level,
-      levelLabel: levelInfo?.label,
-      levelMultiplier: getLevelMultiplier(member.level),
-    };
-  } catch (err: any) {
-    console.warn(
-      `[Estimation] resolveAssigneeProfile failed: ${err?.message || err}`,
-    );
-    return { levelMultiplier: 1.0 };
-  }
-}
-
-// ───── AI difficulty estimator ─────
-async function aiEstimateDifficulty(
-  task: any,
-  userId: string,
-  profile?: AssigneeProfile,
-): Promise<{
-  difficulty: "easy" | "medium" | "hard";
-  multiplier: number;
-} | null> {
-  const title = String(task.title ?? "");
-  const description = String(task.description ?? "");
-  if (!title && !description) return null;
-
-  const deadlineStr = task.deadline
-    ? new Date(task.deadline).toISOString().split("T")[0]
-    : null;
-  const profileKey = profile
-    ? `${profile.industryCode ?? ""}|${profile.positionCode ?? ""}|${profile.levelCode ?? ""}`
-    : "";
-  const cacheKey = estimationCacheKey(
-    userId,
-    title,
-    deadlineStr,
-    `${description}||${profileKey}`,
-  );
-
-  // Check cache first
-  const cached = await getCachedEstimation(cacheKey);
-  if (cached) {
-    return cached as {
-      difficulty: "easy" | "medium" | "hard";
-      multiplier: number;
-    };
-  }
-
-  try {
-    const profileLines: string[] = [];
-    if (profile?.industryLabel)
-      profileLines.push(`Ngành nghề: ${profile.industryLabel}`);
-    if (profile?.positionLabel)
-      profileLines.push(`Vị trí người thực hiện: ${profile.positionLabel}`);
-    if (profile?.levelLabel)
-      profileLines.push(`Level người thực hiện: ${profile.levelLabel}`);
-
-    const prompt = `Phân tích độ phức tạp công việc này, có cân nhắc vai trò người thực hiện (nếu có), và trả về JSON duy nhất.
-
-Tiêu đề: ${title}
-${description ? `Mô tả: ${description}` : ""}
-${task.priority ? `Ưu tiên: ${task.priority}` : ""}
-${deadlineStr ? `Deadline: ${deadlineStr}` : ""}
-${profileLines.join("\n")}
-
-Bối cảnh THỜI ĐẠI AI (bắt buộc áp dụng khi ước lượng):
-- Người làm có công cụ AI (Cursor, Copilot, ChatGPT, Gemini) hỗ trợ viết code, soạn thảo, phân tích, viết test, tối ưu, nghiên cứu.
-- Rất nhiều bước trước đây tốn nhiều giờ nay chỉ còn 20-60 phút.
-- KHÔNG ước lượng theo thời gian thời đại chưa có AI.
-
-Hướng dẫn phân loại:
-- "easy": công việc đơn giản / quen thuộc / AI làm hộ gần hết, thường ≤ 45 phút.
-- "medium": công việc tiêu chuẩn, cần tập trung nhưng AI hỗ trợ tốt, thường 45-120 phút.
-- "hard": thật sự phức tạp (research chuyên sâu, tích hợp nhiều hệ thống, rủi ro cao), thường 2-4 giờ.
-- KHÔNG nhân thêm theo level ở đây (level sẽ được hệ thống nhân ngoài), chỉ đánh giá độ khó nội tại trong thời đại AI.
-
-Trả về JSON (KHÔNG kèm text khác):
-{"difficulty":"easy|medium|hard","multiplier":0.7|1.0|1.25,"reasoning":"lý do ngắn"}`;
-
-    const result = await Promise.race([
-      aiProvider.chat({
-        messages: [
-          {
-            role: "system",
-            content:
-              "You are a task complexity analyzer. Output valid JSON only. No markdown.",
-          },
-          { role: "user", content: prompt },
-        ],
-        temperature: 0.2,
-        maxTokens: 200,
-      }),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("AI_TIMEOUT")), 5000),
-      ),
-    ]);
-
-    const parsed = JSON.parse(extractJson(result.content || "{}"));
-    const difficulty = (
-      ["easy", "medium", "hard"].includes(parsed.difficulty)
-        ? parsed.difficulty
-        : "medium"
-    ) as "easy" | "medium" | "hard";
-    const multiplierMap: Record<string, number> = {
-      easy: 0.7,
-      medium: 1.0,
-      hard: 1.25,
-    };
-    const multiplier = multiplierMap[difficulty] ?? 1.0;
-
-    const estimation = { difficulty, multiplier };
-    await setCachedEstimation(cacheKey, estimation);
-    return estimation;
-  } catch (err: any) {
-    console.warn(
-      `[Estimation] AI difficulty analysis failed for "${title}": ${err.message}`,
-    );
-    return null;
-  }
-}
-
-// ───── Main estimation function (heuristic + AI hybrid) ─────
-async function ensureTaskPlanningInputsWithMeta(
-  task: any,
-  plannerStartDate: Date,
-  userId: string,
-): Promise<TaskEstimationMeta | null> {
-  const taskId = String(task._id);
-  const estimatedFields: string[] = [];
-  let method: EstimationMethod = "user";
-  let confidence = 1.0;
-  let heuristicDuration: number | undefined;
-  let aiDifficulty: "easy" | "medium" | "hard" | undefined;
-  let aiMultiplier: number | undefined;
-  let baseEstimateValue: number | undefined;
-  let priorityMultiplierValue: number | undefined;
-  let keywordMultiplierValue: number | undefined;
-  let levelMultiplierValue: number | undefined;
-  let historyMultiplierValue: number | undefined;
-
-  // All fields already provided by user → no estimation needed
-  if (
-    task.estimatedDuration != null &&
-    task.dailyTargetDuration != null &&
-    task.dailyTargetMin != null
-  ) {
-    return null;
-  }
-
-  // ── Compute context ──
-  const startSource =
-    task?.startAt ?? task?.teamAssignment?.startAt ?? plannerStartDate;
-  const startAt = isValidDateValue(startSource)
-    ? new Date(startSource)
-    : new Date(plannerStartDate);
-
-  const deadlineSource = task?.deadline;
-  const fallbackDeadline = new Date(startAt);
-  fallbackDeadline.setDate(fallbackDeadline.getDate() + 7);
-  const deadline = isValidDateValue(deadlineSource)
-    ? new Date(deadlineSource)
-    : fallbackDeadline;
-
-  const startDateOnly = new Date(`${toLocalDateStr(startAt)}T00:00:00`);
-  const deadlineDateOnly = new Date(`${toLocalDateStr(deadline)}T00:00:00`);
-  const daysUntilDeadline = Math.max(
-    1,
-    Math.floor(
-      (deadlineDateOnly.getTime() - startDateOnly.getTime()) /
-        (1000 * 60 * 60 * 24),
-    ) + 1,
-  );
-
-  // Resolve assignee profile (team industry/position/level) once
-  const assigneeProfile = await resolveAssigneeProfile(task);
-  const assigneeIdForHistory = task?.teamAssignment?.assigneeId
-    ? String(task.teamAssignment.assigneeId)
-    : undefined;
-  const personalizationInsight =
-    await getPersonalizationInsight(assigneeIdForHistory);
-
-  // ── estimatedDuration ──
-  if (task.estimatedDuration == null) {
-    // Step 1: Heuristic base — continuous logarithmic scale.
-    // Smooth curve: ~45 min (1 day) → ~90 (3d) → ~180 (7d) → ~360 (14d) → ~540 (30d+)
-    const baseEstimate = clamp(
-      roundToNearest5(45 + 95 * Math.log2(Math.max(1, daysUntilDeadline))),
-      45,
-      540,
-    );
-    baseEstimateValue = baseEstimate;
-
-    const priority = String(task.priority ?? "medium").toLowerCase();
-    const priorityMultiplier =
-      priority === "urgent" ? 1.3 : priority === "high" ? 1.2 : 1;
-    priorityMultiplierValue = priorityMultiplier;
-
-    const text =
-      `${String(task.title ?? "")} ${String(task.description ?? "")}`.toLowerCase();
-    const keywordMultiplier = getKeywordMultiplier(
-      text,
-      assigneeProfile.industryCode,
-    );
-    keywordMultiplierValue = keywordMultiplier;
-
-    heuristicDuration = clamp(
-      roundToNearest5(baseEstimate * priorityMultiplier * keywordMultiplier),
-      60,
-      1440,
-    );
-
-    // Step 2: Try AI estimation (có context vị trí/level người làm)
-    const aiResult = await aiEstimateDifficulty(task, userId, assigneeProfile);
-    let preLevelDuration: number;
-    if (aiResult) {
-      aiDifficulty = aiResult.difficulty;
-      aiMultiplier = aiResult.multiplier;
-      const aiAdjusted = heuristicDuration * aiResult.multiplier;
-      const hybridDuration = aiAdjusted * 0.6 + heuristicDuration * 0.4;
-      preLevelDuration = hybridDuration;
-      method = "hybrid";
-      confidence = aiResult.difficulty === "medium" ? 0.7 : 0.8;
-    } else {
-      preLevelDuration = heuristicDuration;
-      method = "heuristic";
-      confidence = 0.5;
-    }
-
-    // Step 3: Apply level multiplier (intern chậm hơn, senior nhanh hơn)
-    const levelMultiplier = assigneeProfile.levelMultiplier || 1.0;
-    levelMultiplierValue = levelMultiplier;
-    const personalizationMultiplier = personalizationInsight?.multiplier ?? 1.0;
-    historyMultiplierValue = personalizationMultiplier;
-
-    // Step 4: AI-era multiplier (AI rút ngắn đáng kể knowledge-work)
-    const aiEraMultiplier = getAiEraMultiplier(assigneeProfile.industryCode);
-
-    const finalDuration =
-      preLevelDuration *
-      levelMultiplier *
-      personalizationMultiplier *
-      aiEraMultiplier;
-
-    task.estimatedDuration = clamp(roundToNearest5(finalDuration), 30, 1440);
-
-    estimatedFields.push("estimatedDuration");
-    console.log(
-      `[Estimation] Task "${task.title}": ${method} → ${task.estimatedDuration}min` +
-        (aiDifficulty ? ` (AI: ${aiDifficulty}, ×${aiMultiplier})` : "") +
-        (assigneeProfile.levelCode
-          ? ` (level: ${assigneeProfile.levelCode}, ×${levelMultiplier})`
-          : "") +
-        (personalizationInsight
-          ? ` (history: n=${personalizationInsight.sampleSize}, avg=${personalizationInsight.avgRatio}, ×${personalizationMultiplier.toFixed(2)})`
-          : "") +
-        ` | days=${daysUntilDeadline}, base=${heuristicDuration}min`,
-    );
-  }
-
-  // ── dailyTargetDuration ──
-  if (task.dailyTargetDuration == null) {
-    const estDuration = Math.max(30, Number(task.estimatedDuration ?? 120));
-    const isTeamTask = !!task.teamAssignment;
-    const hasHardDeadline = isValidDateValue(deadlineSource);
-
-    if (isTeamTask && hasHardDeadline) {
-      // Team task với deadline cứng → PHẢI hoàn thành trước deadline
-      // Dùng safety factor 80%: plan xong trong 80% số ngày, 20% buffer
-      const effectiveDays = Math.max(1, Math.floor(daysUntilDeadline * 0.8));
-      const rawTarget = estDuration / effectiveDays;
-      // Team tasks cho phép lên tới 480 phút/ngày (8h) vì phải hoàn thành bằng mọi giá
-      task.dailyTargetDuration = clamp(roundToNearest5(rawTarget), 60, 480);
-    } else {
-      // Task cá nhân hoặc không có hard deadline → chia đều bình thường
-      task.dailyTargetDuration = clamp(
-        roundToNearest5(estDuration / daysUntilDeadline),
-        30,
-        240,
-      );
-    }
-    estimatedFields.push("dailyTargetDuration");
-  }
-
-  // ── dailyTargetMin ──
-  if (task.dailyTargetMin == null) {
-    const isTeamTask = !!task.teamAssignment;
-    const minRatio = isTeamTask ? 0.7 : 0.5; // Team tasks: min = 70% of max
-    task.dailyTargetMin = Math.max(
-      15,
-      roundToNearest5(Number(task.dailyTargetDuration ?? 60) * minRatio),
-    );
-    estimatedFields.push("dailyTargetMin");
-  }
-
-  // ── Edge cases ──
-  // Nếu deadline đã quá hạn, đánh dấu confidence rất thấp
-  const now = new Date();
-  if (deadline < now) {
-    confidence = Math.min(confidence, 0.3);
-  }
-  // Nếu không có deadline gốc (dùng fallback 7 ngày), giảm confidence
-  if (!isValidDateValue(deadlineSource)) {
-    confidence = Math.min(confidence, 0.4);
-  }
-
-  return {
-    taskId,
-    method,
-    confidence: parseFloat(confidence.toFixed(2)),
-    estimatedFields,
-    heuristicDuration,
-    aiDifficulty,
-    aiMultiplier,
-    factors: {
-      baseEstimate: baseEstimateValue,
-      priorityMultiplier: priorityMultiplierValue,
-      keywordMultiplier: keywordMultiplierValue,
-      levelMultiplier: levelMultiplierValue,
-      historyMultiplier: historyMultiplierValue,
-    },
-    finalDuration: task.estimatedDuration,
-    finalDailyTarget: task.dailyTargetDuration,
-    finalDailyMin: task.dailyTargetMin,
-  };
-}

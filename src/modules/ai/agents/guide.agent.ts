@@ -8,6 +8,11 @@ import {
   type KbModule,
   type KbSearchResult,
 } from "./kb-retriever.service";
+import {
+  toCitations,
+  type AgentCitation,
+  type AgentTraceStep,
+} from "./system-agent.service";
 
 export type GuideAgentParams = {
   userId?: string;
@@ -32,6 +37,8 @@ export type GuideAgentResult = {
   retrievalMode?: string;
   kbChunksUsed?: number;
   guardrailFlags?: string[];
+  sources?: AgentCitation[];
+  steps?: AgentTraceStep[];
 };
 
 const formatKbSnippets = (results: KbSearchResult[]): string => {
@@ -72,12 +79,22 @@ ${formatKbSnippets(params.kbResults)}`;
 
 export const guideAgent = {
   run: async (params: GuideAgentParams): Promise<GuideAgentResult> => {
-    const isStandalone = params.historyForAI.length === 0;
+    const { results: kbResults, mode: retrievalMode } =
+      await kbRetriever.searchKbHybrid(params.message, {
+        module: params.kbModule,
+        topK: 4,
+        userId: params.userId,
+      });
+
+    const hasCustomMatch = kbResults.some((r) => r.chunk.id.startsWith("custom:"));
+    const isStandalone = params.historyForAI.length === 0 && !hasCustomMatch;
     const cacheKey = isStandalone
       ? aiCacheService.buildPromptHash(
-          `guide:v1:${params.userLang}:${params.kbModule || "all"}:${normalizeKbText(params.message)}`,
+          `guide:v2:${params.userLang}:${params.kbModule || "all"}:${normalizeKbText(params.message)}`,
         )
       : null;
+
+    const citations = toCitations(kbResults);
 
     if (cacheKey) {
       const cached = await aiCacheService.getGuideReply(cacheKey);
@@ -88,7 +105,16 @@ export const guideAgent = {
           usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
           cached: true,
           retrievalMode: "cache",
-          kbChunksUsed: 0,
+          kbChunksUsed: kbResults.length,
+          sources: citations,
+          steps: [
+            {
+              tool: "search_system_docs",
+              label: "Tra cứu tài liệu hệ thống (Cache)",
+              summary: `${citations.length} đoạn tài liệu khớp · trả lời tức thì 0 token`,
+              status: "ok",
+            },
+          ],
         };
       }
     }
@@ -99,12 +125,6 @@ export const guideAgent = {
         throw new Error("AI_DAILY_QUOTA_EXCEEDED");
       }
     }
-
-    const { results: kbResults, mode: retrievalMode } =
-      await kbRetriever.searchKbHybrid(params.message, {
-        module: params.kbModule,
-        topK: 3,
-      });
 
     const systemPrompt = buildGuideSystemPrompt({
       userLang: params.userLang,
@@ -144,6 +164,15 @@ export const guideAgent = {
       retrievalMode,
       kbChunksUsed: kbResults.length,
       guardrailFlags: sanitized.flags,
+      sources: citations,
+      steps: [
+        {
+          tool: "search_system_docs",
+          label: "Tra cứu Kho Tài Liệu Hệ Thống",
+          summary: `${citations.length} đoạn tài liệu (${retrievalMode})`,
+          status: "ok",
+        },
+      ],
     };
   },
 };

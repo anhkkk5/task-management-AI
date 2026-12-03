@@ -1,6 +1,6 @@
 import { Types } from "mongoose";
 import axios from "axios";
-import { ContactSearchService, Contact } from "../contact-search.service";
+import { ContactSearchService } from "../contact-search.service";
 
 // Mock axios
 jest.mock("axios");
@@ -24,6 +24,23 @@ describe("ContactSearchService", () => {
   const mockUserId = new Types.ObjectId();
   const mockAccessToken = "mock_access_token_123";
 
+  const mockUserWithToken = (
+    token: string | null = mockAccessToken,
+    notFound = false,
+  ) => {
+    const { User } = require("../../../auth/auth.model");
+    (User.findById as jest.Mock).mockReturnValue({
+      select: jest.fn().mockResolvedValueOnce(
+        notFound
+          ? null
+          : {
+              _id: mockUserId,
+              googleAccessToken: token,
+            },
+      ),
+    });
+  };
+
   beforeEach(() => {
     jest.clearAllMocks();
     jest.resetAllMocks();
@@ -32,41 +49,27 @@ describe("ContactSearchService", () => {
 
   describe("searchContacts - Valid search term", () => {
     it("should search contacts with valid search term", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [
+        connections: [
           {
-            person: {
-              resourceName: "people/c1234567890",
-              names: [{ displayName: "John Doe" }],
-              emailAddresses: [{ value: "john.doe@example.com" }],
-              photos: [{ url: "https://example.com/photo1.jpg" }],
-              phoneNumbers: [{ canonicalForm: "+1-555-0100" }],
-            },
+            resourceName: "people/c1234567890",
+            names: [{ displayName: "John Doe" }],
+            emailAddresses: [{ value: "john.doe@example.com" }],
+            photos: [{ url: "https://example.com/photo1.jpg" }],
+            phoneNumbers: [{ canonicalForm: "+1-555-0100" }],
           },
           {
-            person: {
-              resourceName: "people/c0987654321",
-              names: [{ displayName: "John Smith" }],
-              emailAddresses: [{ value: "john.smith@example.com" }],
-              photos: [{ url: "https://example.com/photo2.jpg" }],
-              phoneNumbers: [{ canonicalForm: "+1-555-0101" }],
-            },
+            resourceName: "people/c0987654321",
+            names: [{ displayName: "John Smith" }],
+            emailAddresses: [{ value: "john.smith@example.com" }],
+            photos: [{ url: "https://example.com/photo2.jpg" }],
+            phoneNumbers: [{ canonicalForm: "+1-555-0101" }],
           },
         ],
       };
 
-      // Mock User.findById
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
-
-      // Mock axios.get
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
       const result = await contactSearchService.searchContacts(
@@ -94,28 +97,18 @@ describe("ContactSearchService", () => {
     });
 
     it("should normalize email to lowercase", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [
+        connections: [
           {
-            person: {
-              resourceName: "people/c1234567890",
-              names: [{ displayName: "John Doe" }],
-              emailAddresses: [{ value: "JOHN.DOE@EXAMPLE.COM" }],
-              photos: [{ url: "https://example.com/photo1.jpg" }],
-            },
+            resourceName: "people/c1234567890",
+            names: [{ displayName: "John Doe" }],
+            emailAddresses: [{ value: "JOHN.DOE@EXAMPLE.COM" }],
+            photos: [{ url: "https://example.com/photo1.jpg" }],
           },
         ],
       };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
 
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
@@ -130,27 +123,17 @@ describe("ContactSearchService", () => {
     });
 
     it("should use email prefix as name fallback when name is missing", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [
+        connections: [
           {
-            person: {
-              resourceName: "people/c1234567890",
-              emailAddresses: [{ value: "john.doe@example.com" }],
-              photos: [{ url: "https://example.com/photo1.jpg" }],
-            },
+            resourceName: "people/c1234567890",
+            emailAddresses: [{ value: "john.doe@example.com" }],
+            photos: [{ url: "https://example.com/photo1.jpg" }],
           },
         ],
       };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
 
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
@@ -165,27 +148,17 @@ describe("ContactSearchService", () => {
     });
 
     it("should handle contacts without avatar", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [
+        connections: [
           {
-            person: {
-              resourceName: "people/c1234567890",
-              names: [{ displayName: "John Doe" }],
-              emailAddresses: [{ value: "john.doe@example.com" }],
-            },
+            resourceName: "people/c1234567890",
+            names: [{ displayName: "John Doe" }],
+            emailAddresses: [{ value: "john.doe@example.com" }],
           },
         ],
       };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
 
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
@@ -196,44 +169,32 @@ describe("ContactSearchService", () => {
         0,
       );
 
-      expect(result[0].avatar).toBeUndefined();
+      expect(result[0].avatar).toBeNull();
     });
 
     it("should skip contacts without email address", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [
+        connections: [
           {
-            person: {
-              resourceName: "people/c1234567890",
-              names: [{ displayName: "John Doe" }],
-              // No email address
-            },
+            resourceName: "people/c1234567890",
+            names: [{ displayName: "John Doe" }],
+            // No email address
           },
           {
-            person: {
-              resourceName: "people/c0987654321",
-              names: [{ displayName: "Jane Doe" }],
-              emailAddresses: [{ value: "jane.doe@example.com" }],
-            },
+            resourceName: "people/c0987654321",
+            names: [{ displayName: "Jane Doe" }],
+            emailAddresses: [{ value: "jane.doe@example.com" }],
           },
         ],
       };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
 
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
       const result = await contactSearchService.searchContacts(
         mockUserId,
-        "john",
+        "doe",
         50,
         0,
       );
@@ -271,27 +232,17 @@ describe("ContactSearchService", () => {
 
   describe("searchContacts - Special characters", () => {
     it("should handle search term with special characters", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [
+        connections: [
           {
-            person: {
-              resourceName: "people/c1234567890",
-              names: [{ displayName: "José García" }],
-              emailAddresses: [{ value: "jose.garcia@example.com" }],
-            },
+            resourceName: "people/c1234567890",
+            names: [{ displayName: "José García" }],
+            emailAddresses: [{ value: "jose.garcia@example.com" }],
           },
         ],
       };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
 
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
@@ -307,27 +258,17 @@ describe("ContactSearchService", () => {
     });
 
     it("should handle search term with quotes and special symbols", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [
+        connections: [
           {
-            person: {
-              resourceName: "people/c1234567890",
-              names: [{ displayName: "O'Brien" }],
-              emailAddresses: [{ value: "obrien@example.com" }],
-            },
+            resourceName: "people/c1234567890",
+            names: [{ displayName: "O'Brien" }],
+            emailAddresses: [{ value: "obrien@example.com" }],
           },
         ],
       };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
 
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
@@ -345,48 +286,27 @@ describe("ContactSearchService", () => {
 
   describe("searchContacts - Token refresh on expired token", () => {
     it("should throw error when token is expired and refresh not implemented", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
-
-      // First call returns 401 (token expired)
       mockedAxios.get.mockRejectedValueOnce({
         response: { status: 401 },
       });
 
-      // Token refresh is not implemented, so it returns null
       await expect(
         contactSearchService.searchContacts(mockUserId, "john", 50, 0),
       ).rejects.toThrow("Failed to refresh Google authentication");
     });
 
     it("should handle 401 error and attempt token refresh", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
-
-      // First call returns 401 (token expired)
       mockedAxios.get.mockRejectedValueOnce({
         response: { status: 401 },
       });
 
-      // Token refresh returns null (not implemented)
       try {
         await contactSearchService.searchContacts(mockUserId, "john", 50, 0);
       } catch (error) {
-        // Should throw error about failed token refresh
         expect((error as Error).message).toContain("Failed to refresh");
       }
     });
@@ -394,15 +314,7 @@ describe("ContactSearchService", () => {
 
   describe("searchContacts - Error handling for Google API failures", () => {
     it("should handle 400 Bad Request error", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
+      mockUserWithToken();
 
       mockedAxios.get.mockRejectedValueOnce({
         response: {
@@ -417,15 +329,7 @@ describe("ContactSearchService", () => {
     });
 
     it("should handle 403 Forbidden error", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
+      mockUserWithToken();
 
       mockedAxios.get.mockRejectedValueOnce({
         response: { status: 403 },
@@ -437,15 +341,7 @@ describe("ContactSearchService", () => {
     });
 
     it("should handle 429 Rate Limit error", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
+      mockUserWithToken();
 
       mockedAxios.get.mockRejectedValueOnce({
         response: { status: 429 },
@@ -457,15 +353,7 @@ describe("ContactSearchService", () => {
     });
 
     it("should handle 500 Internal Server Error", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
+      mockUserWithToken();
 
       mockedAxios.get.mockRejectedValueOnce({
         response: { status: 500 },
@@ -477,15 +365,7 @@ describe("ContactSearchService", () => {
     });
 
     it("should handle 503 Service Unavailable error", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
+      mockUserWithToken();
 
       mockedAxios.get.mockRejectedValueOnce({
         response: { status: 503 },
@@ -497,15 +377,7 @@ describe("ContactSearchService", () => {
     });
 
     it("should handle network timeout error", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
+      mockUserWithToken();
 
       mockedAxios.get.mockRejectedValueOnce({
         code: "ECONNABORTED",
@@ -517,15 +389,7 @@ describe("ContactSearchService", () => {
     });
 
     it("should handle network connection refused error", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
+      mockUserWithToken();
 
       mockedAxios.get.mockRejectedValueOnce({
         code: "ECONNREFUSED",
@@ -537,15 +401,7 @@ describe("ContactSearchService", () => {
     });
 
     it("should handle DNS resolution error", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
+      mockUserWithToken();
 
       mockedAxios.get.mockRejectedValueOnce({
         code: "ENOTFOUND",
@@ -557,10 +413,7 @@ describe("ContactSearchService", () => {
     });
 
     it("should throw error if user not found", async () => {
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(null),
-      });
+      mockUserWithToken(null, true);
 
       await expect(
         contactSearchService.searchContacts(mockUserId, "john", 50, 0),
@@ -568,15 +421,7 @@ describe("ContactSearchService", () => {
     });
 
     it("should throw error if user has no Google access token", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: null,
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
+      mockUserWithToken(null);
 
       await expect(
         contactSearchService.searchContacts(mockUserId, "john", 50, 0),
@@ -585,141 +430,111 @@ describe("ContactSearchService", () => {
   });
 
   describe("searchContacts - Pagination parameters", () => {
-    it("should respect limit parameter", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+    it("should respect limit parameter when slicing client-side", async () => {
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [
+        connections: [
           {
-            person: {
-              resourceName: "people/c1",
-              names: [{ displayName: "Contact 1" }],
-              emailAddresses: [{ value: "contact1@example.com" }],
-            },
+            resourceName: "people/c1",
+            names: [{ displayName: "Contact 1" }],
+            emailAddresses: [{ value: "contact1@example.com" }],
+          },
+          {
+            resourceName: "people/c2",
+            names: [{ displayName: "Contact 2" }],
+            emailAddresses: [{ value: "contact2@example.com" }],
+          },
+          {
+            resourceName: "people/c3",
+            names: [{ displayName: "Contact 3" }],
+            emailAddresses: [{ value: "contact3@example.com" }],
           },
         ],
       };
 
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
-
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
-      await contactSearchService.searchContacts(mockUserId, "contact", 25, 0);
+      const result = await contactSearchService.searchContacts(
+        mockUserId,
+        "contact",
+        2,
+        0,
+      );
 
+      expect(result).toHaveLength(2);
       expect(mockedAxios.get).toHaveBeenCalledWith(
-        expect.any(String),
+        expect.stringContaining("/people/me/connections"),
         expect.objectContaining({
           params: expect.objectContaining({
-            pageSize: 25,
+            pageSize: 1000,
           }),
         }),
       );
     });
 
-    it("should cap limit to default page size", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+    it("should apply offset parameter when paginating results", async () => {
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [],
+        connections: [
+          {
+            resourceName: "people/c1",
+            names: [{ displayName: "Contact 1" }],
+            emailAddresses: [{ value: "contact1@example.com" }],
+          },
+          {
+            resourceName: "people/c2",
+            names: [{ displayName: "Contact 2" }],
+            emailAddresses: [{ value: "contact2@example.com" }],
+          },
+          {
+            resourceName: "people/c3",
+            names: [{ displayName: "Contact 3" }],
+            emailAddresses: [{ value: "contact3@example.com" }],
+          },
+        ],
       };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
 
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
-      await contactSearchService.searchContacts(mockUserId, "contact", 100, 0);
-
-      expect(mockedAxios.get).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.objectContaining({
-          params: expect.objectContaining({
-            pageSize: 50, // Should be capped to 50
-          }),
-        }),
+      const result = await contactSearchService.searchContacts(
+        mockUserId,
+        "contact",
+        2,
+        1,
       );
+
+      expect(result).toHaveLength(2);
+      expect(result[0].id).toBe("people/c2");
+      expect(result[1].id).toBe("people/c3");
     });
 
     it("should use default limit when not provided", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
-      const mockGoogleResponse = {
-        results: [],
-      };
+      mockedAxios.get.mockResolvedValueOnce({ data: { connections: [] } });
 
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
+      const result = await contactSearchService.searchContacts(
+        mockUserId,
+        "contact",
+      );
 
-      mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
-
-      await contactSearchService.searchContacts(mockUserId, "contact");
-
+      expect(result).toEqual([]);
       expect(mockedAxios.get).toHaveBeenCalledWith(
-        expect.any(String),
+        expect.stringContaining("/people/me/connections"),
         expect.objectContaining({
           params: expect.objectContaining({
-            pageSize: 50, // Default page size
+            pageSize: 1000,
           }),
         }),
       );
     });
 
-    it("should pass offset parameter to API", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+    it("should handle empty connections from API", async () => {
+      mockUserWithToken();
 
-      const mockGoogleResponse = {
-        results: [],
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
-
-      mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
-
-      await contactSearchService.searchContacts(mockUserId, "contact", 50, 100);
-
-      // Note: The current implementation doesn't use offset in the API call
-      // This test documents the current behavior
-      expect(mockedAxios.get).toHaveBeenCalled();
-    });
-
-    it("should handle empty results from API", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
-
-      const mockGoogleResponse = {
-        results: [],
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
-
-      mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
+      mockedAxios.get.mockResolvedValueOnce({ data: { connections: [] } });
 
       const result = await contactSearchService.searchContacts(
         mockUserId,
@@ -731,20 +546,10 @@ describe("ContactSearchService", () => {
       expect(result).toEqual([]);
     });
 
-    it("should handle API response with no results field", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+    it("should handle API response with no connections field", async () => {
+      mockUserWithToken();
 
-      const mockGoogleResponse = {};
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
-
-      mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
+      mockedAxios.get.mockResolvedValueOnce({ data: {} });
 
       const result = await contactSearchService.searchContacts(
         mockUserId,
@@ -759,31 +564,21 @@ describe("ContactSearchService", () => {
 
   describe("searchContacts - Additional edge cases", () => {
     it("should handle multiple phone numbers", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [
+        connections: [
           {
-            person: {
-              resourceName: "people/c1234567890",
-              names: [{ displayName: "John Doe" }],
-              emailAddresses: [{ value: "john.doe@example.com" }],
-              phoneNumbers: [
-                { canonicalForm: "+1-555-0100" },
-                { canonicalForm: "+1-555-0101" },
-              ],
-            },
+            resourceName: "people/c1234567890",
+            names: [{ displayName: "John Doe" }],
+            emailAddresses: [{ value: "john.doe@example.com" }],
+            phoneNumbers: [
+              { canonicalForm: "+1-555-0100" },
+              { canonicalForm: "+1-555-0101" },
+            ],
           },
         ],
       };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
 
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
@@ -800,30 +595,20 @@ describe("ContactSearchService", () => {
     });
 
     it("should handle phone numbers with value fallback", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [
+        connections: [
           {
-            person: {
-              resourceName: "people/c1234567890",
-              names: [{ displayName: "John Doe" }],
-              emailAddresses: [{ value: "john.doe@example.com" }],
-              phoneNumbers: [
-                { value: "555-0100" }, // No canonicalForm
-              ],
-            },
+            resourceName: "people/c1234567890",
+            names: [{ displayName: "John Doe" }],
+            emailAddresses: [{ value: "john.doe@example.com" }],
+            phoneNumbers: [
+              { value: "555-0100" }, // No canonicalForm
+            ],
           },
         ],
       };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
 
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
@@ -838,27 +623,17 @@ describe("ContactSearchService", () => {
     });
 
     it("should use resourceName as contact ID", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [
+        connections: [
           {
-            person: {
-              resourceName: "people/c1234567890",
-              names: [{ displayName: "John Doe" }],
-              emailAddresses: [{ value: "john.doe@example.com" }],
-            },
+            resourceName: "people/c1234567890",
+            names: [{ displayName: "John Doe" }],
+            emailAddresses: [{ value: "john.doe@example.com" }],
           },
         ],
       };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
 
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
@@ -873,26 +648,16 @@ describe("ContactSearchService", () => {
     });
 
     it("should fallback to email as ID if resourceName missing", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
       const mockGoogleResponse = {
-        results: [
+        connections: [
           {
-            person: {
-              names: [{ displayName: "John Doe" }],
-              emailAddresses: [{ value: "john.doe@example.com" }],
-            },
+            names: [{ displayName: "John Doe" }],
+            emailAddresses: [{ value: "john.doe@example.com" }],
           },
         ],
       };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
 
       mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
 
@@ -907,21 +672,9 @@ describe("ContactSearchService", () => {
     });
 
     it("should set correct API headers", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
-      const mockGoogleResponse = {
-        results: [],
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
-
-      mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
+      mockedAxios.get.mockResolvedValueOnce({ data: { connections: [] } });
 
       await contactSearchService.searchContacts(mockUserId, "john", 50, 0);
 
@@ -937,21 +690,9 @@ describe("ContactSearchService", () => {
     });
 
     it("should set 10 second timeout for API requests", async () => {
-      const mockUser = {
-        _id: mockUserId,
-        googleAccessToken: mockAccessToken,
-      };
+      mockUserWithToken();
 
-      const mockGoogleResponse = {
-        results: [],
-      };
-
-      const { User } = require("../../../auth/auth.model");
-      (User.findById as jest.Mock).mockReturnValue({
-        select: jest.fn().mockResolvedValueOnce(mockUser),
-      });
-
-      mockedAxios.get.mockResolvedValueOnce({ data: mockGoogleResponse });
+      mockedAxios.get.mockResolvedValueOnce({ data: { connections: [] } });
 
       await contactSearchService.searchContacts(mockUserId, "john", 50, 0);
 

@@ -590,3 +590,71 @@ export const getUsageSummary = async (
     handleAiError(res, err);
   }
 };
+
+export const listKbDocs = async (
+  req: Request,
+  res: Response,
+): Promise<void> => {
+  try {
+    const userId = getUserId(req);
+    if (!userId) {
+      res.status(401).json({ message: "Chưa đăng nhập" });
+      return;
+    }
+    const { kbRetriever } = await import("./agents/kb-retriever.service");
+    const data = await kbRetriever.listAllDocs(userId);
+    res.status(200).json(data);
+  } catch (err) {
+    handleAiError(res, err);
+  }
+};
+
+export const createKbDoc = async (
+  req: Request,
+  res: Response,
+): Promise<void> => {
+  try {
+    const userId = getUserId(req);
+    if (!userId) {
+      res.status(401).json({ message: "Chưa đăng nhập" });
+      return;
+    }
+    const body = (req as any).body ?? {};
+    const { kbRetriever } = await import("./agents/kb-retriever.service");
+    const doc = await kbRetriever.createCustomDoc(userId, {
+      title: String(body.title ?? ""),
+      module: body.module,
+      route: body.route,
+      content: String(body.content ?? ""),
+    });
+    res.status(201).json({
+      doc,
+      message: "Đã nạp tài liệu vào Kho Kiến Thức — Agent đã học ngay lập tức!",
+    });
+  } catch (err) {
+    handleAiError(res, err);
+  }
+};
+
+export const deleteKbDoc = async (
+  req: Request,
+  res: Response,
+): Promise<void> => {
+  try {
+    const userId = getUserId(req);
+    if (!userId) {
+      res.status(401).json({ message: "Chưa đăng nhập" });
+      return;
+    }
+    const docId = String(req.params.id || "");
+    const { kbRetriever } = await import("./agents/kb-retriever.service");
+    const deleted = await kbRetriever.deleteCustomDoc(userId, docId);
+    if (!deleted) {
+      res.status(404).json({ message: "Không tìm thấy tài liệu để xóa" });
+      return;
+    }
+    res.status(200).json({ success: true, message: "Đã xóa tài liệu khỏi Agent" });
+  } catch (err) {
+    handleAiError(res, err);
+  }
+};

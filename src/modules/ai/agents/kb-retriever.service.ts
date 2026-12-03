@@ -1,14 +1,17 @@
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import mongoose, { Types } from "mongoose";
 import { cosineSimilarity, embeddingService } from "./embedding.service";
+import { AiKbDoc } from "./kb-doc.model";
 
 export type KbModule =
   | "tasks"
   | "calendar"
   | "teams"
   | "notifications"
-  | "chat-and-profile";
+  | "chat-and-profile"
+  | "system";
 
 export interface KbChunk {
   id: string;
@@ -33,6 +36,8 @@ const VALID_MODULES: Record<string, KbModule> = {
   teams: "teams",
   notifications: "notifications",
   "chat-and-profile": "chat-and-profile",
+  "system-architecture": "system",
+  system: "system",
 };
 
 const SYNONYM_EXPANSIONS: Array<{ pattern: RegExp; extra: string }> = [
@@ -75,6 +80,18 @@ const SYNONYM_EXPANSIONS: Array<{ pattern: RegExp; extra: string }> = [
     extra: "truong nhom phan quyen thanh vien",
   },
   { pattern: /\b(de xuat|goi y)\b/g, extra: "ai toi uu lich goi y" },
+  {
+    pattern: /\b(sprint|chia deu|xep deu|di lam|gan nhom)\b/g,
+    extra: "gan nhieu nhom khung gio di lam sprint tuan routine calendar",
+  },
+  {
+    pattern: /\b(them nhanh|quick add|1 dong|1 click)\b/g,
+    extra: "quick add them nhanh 1 dong tao xep lich tasks",
+  },
+  {
+    pattern: /\b(mcp|rag|agent|kien truc|thuat toan|edf|hybrid)\b/g,
+    extra: "kien truc he thong taskmind ai agent hybrid rag mcp",
+  },
 ];
 
 export const normalizeKbText = (text: string): string =>
@@ -256,6 +273,93 @@ const computeKbHash = (chunks: KbChunk[]): string => {
   return crypto.createHash("sha256").update(payload).digest("hex").slice(0, 16);
 };
 
+const loadCustomDocChunks = async (_userId?: string): Promise<KbChunk[]> => {
+  if (mongoose.connection.readyState !== 1) return [];
+  try {
+    const docs = await AiKbDoc.find({ isGlobal: true }).sort({ updatedAt: -1 }).lean();
+    const out: KbChunk[] = [];
+    for (const doc of docs) {
+      const kbModule: KbModule = VALID_MODULES[doc.module] ?? "system";
+      const route = doc.route || "/guide";
+      const raw = String(doc.content || "").trim();
+      if (!raw) continue;
+
+      const sections = raw.split(/\n##\s+/);
+      if (sections.length > 1) {
+        const preamble = sections[0].trim();
+        if (preamble) {
+          const normalizedTitle = normalizeKbText(doc.title);
+          out.push({
+            id: `custom:${String(doc._id)}#0`,
+            module: kbModule,
+            file: `custom:${doc.title}`,
+            route,
+            title: doc.title,
+            content: preamble,
+            normalizedTitle,
+            titleTokens: tokenize(normalizedTitle),
+            contentTokens: tokenize(
+              normalizeKbText(`${kbModule} ${doc.title} ${preamble}`),
+            ),
+          });
+        }
+        for (let i = 1; i < sections.length; i++) {
+          const sec = sections[i];
+          const nlIdx = sec.indexOf("\n");
+          const secTitle = (nlIdx === -1 ? sec : sec.slice(0, nlIdx)).trim();
+          const body = (nlIdx === -1 ? "" : sec.slice(nlIdx + 1)).trim();
+          if (!secTitle || !body) continue;
+          const fullTitle = `${doc.title} — ${secTitle}`;
+          const normalizedTitle = normalizeKbText(fullTitle);
+          out.push({
+            id: `custom:${String(doc._id)}#${i}`,
+            module: kbModule,
+            file: `custom:${doc.title}`,
+            route,
+            title: fullTitle,
+            content: body,
+            normalizedTitle,
+            titleTokens: tokenize(normalizedTitle),
+            contentTokens: tokenize(
+              normalizeKbText(`${kbModule} ${fullTitle} ${body}`),
+            ),
+          });
+        }
+      } else {
+        const normalizedTitle = normalizeKbText(doc.title);
+        out.push({
+          id: `custom:${String(doc._id)}#1`,
+          module: kbModule,
+          file: `custom:${doc.title}`,
+          route,
+          title: doc.title,
+          content: raw,
+          normalizedTitle,
+          titleTokens: tokenize(normalizedTitle),
+          contentTokens: tokenize(
+            normalizeKbText(`${kbModule} ${doc.title} ${raw}`),
+          ),
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+};
+
+export interface KbDocSummary {
+  id: string;
+  title: string;
+  module: KbModule;
+  route: string;
+  source: "system" | "custom";
+  file?: string;
+  chunksCount: number;
+  preview: string;
+  updatedAt?: string;
+}
+
 export const kbRetriever = {
   searchKb: (
     query: string,
@@ -295,12 +399,63 @@ export const kbRetriever = {
 
   searchKbHybrid: async (
     query: string,
-    options?: { module?: KbModule; topK?: number },
+    options?: { module?: KbModule; topK?: number; userId?: string },
   ): Promise<{ results: KbSearchResult[]; mode: HybridRetrievalMode }> => {
-    const chunks = loadKbIndex();
+    const baseChunks = loadKbIndex();
+    const customChunks = await loadCustomDocChunks(options?.userId);
+    const chunks = [...baseChunks, ...customChunks];
     if (chunks.length === 0) {
       return { results: [], mode: "bm25-only" };
     }
+
+    // Nếu có customChunks, tính lại docFreq động cho tập tổng hợp để không sót từ khóa mới
+    const dynamicDf = new Map(cachedDocFreq);
+    let totalLen = cachedAvgContentLen * Math.max(1, baseChunks.length);
+    if (customChunks.length > 0) {
+      for (const chunk of customChunks) {
+        totalLen += chunk.contentTokens.length;
+        const unique = new Set([...chunk.titleTokens, ...chunk.contentTokens]);
+        for (const tok of unique) {
+          dynamicDf.set(tok, (dynamicDf.get(tok) || 0) + 1);
+        }
+      }
+    }
+    const dynamicAvgLen = chunks.length > 0 ? totalLen / chunks.length : 1;
+
+    const scoreChunkBm25 = (chunk: KbChunk, normalized: string, tokens: string[]) => {
+      if (customChunks.length === 0) {
+        return scoreBm25(chunk, normalized, tokens, undefined, chunks.length);
+      }
+      if (tokens.length === 0) return 0;
+      const k1 = 1.5;
+      const b = 0.75;
+      const docLen = Math.max(1, chunk.contentTokens.length);
+      const contentTf = new Map<string, number>();
+      for (const tok of chunk.contentTokens) {
+        contentTf.set(tok, (contentTf.get(tok) || 0) + 1);
+      }
+      const titleSet = new Set(chunk.titleTokens);
+      let score = 0;
+      for (const qt of tokens) {
+        const df = dynamicDf.get(qt) || 0;
+        if (df === 0) continue;
+        const idf = Math.log((chunks.length - df + 0.5) / (df + 0.5) + 1);
+        const tf = contentTf.get(qt) || 0;
+        if (tf > 0) {
+          const denom = tf + k1 * (1 - b + (b * docLen) / dynamicAvgLen);
+          score += idf * ((tf * (k1 + 1)) / denom);
+        }
+        if (titleSet.has(qt)) score += idf * 2.5;
+      }
+      const rawQueryWords = tokenize(normalized);
+      if (rawQueryWords.length >= 2) {
+        for (let i = 0; i < rawQueryWords.length - 1; i++) {
+          const bigram = `${rawQueryWords[i]} ${rawQueryWords[i + 1]}`;
+          if (chunk.normalizedTitle.includes(bigram)) score += 3.0;
+        }
+      }
+      return score;
+    };
 
     const topK = options?.topK ?? 3;
     const { normalized, tokens } = expandQueryTokens(query);
@@ -309,9 +464,7 @@ export const kbRetriever = {
     const bm25Scores = chunks.map((chunk) => ({
       chunk,
       score:
-        tokens.length > 0
-          ? scoreBm25(chunk, normalized, tokens, undefined, chunks.length)
-          : 0,
+        tokens.length > 0 ? scoreChunkBm25(chunk, normalized, tokens) : 0,
     }));
     const bm25Ranked = [...bm25Scores]
       .filter((item) => item.score > 0.2)
@@ -418,5 +571,115 @@ export const kbRetriever = {
     cachedDocFreq = new Map();
     cachedAvgContentLen = 1;
     embeddingService.clearCache();
+  },
+
+  listAllDocs: async (userId?: string): Promise<{
+    docs: KbDocSummary[];
+    totalChunks: number;
+  }> => {
+    const baseChunks = loadKbIndex();
+    const byFile = new Map<string, KbChunk[]>();
+    for (const c of baseChunks) {
+      const list = byFile.get(c.file) || [];
+      list.push(c);
+      byFile.set(c.file, list);
+    }
+
+    const systemDocs: KbDocSummary[] = [];
+    for (const [file, list] of byFile.entries()) {
+      const first = list[0];
+      systemDocs.push({
+        id: `system:${file}`,
+        title: list.map((x) => x.title).slice(0, 2).join(" · "),
+        module: first.module,
+        route: first.route,
+        source: "system",
+        file,
+        chunksCount: list.length,
+        preview: list
+          .map((x) => `• ${x.title}`)
+          .join("\n")
+          .slice(0, 320),
+      });
+    }
+
+    const customDocs: KbDocSummary[] = [];
+    let customChunksTotal = 0;
+    if (mongoose.connection.readyState === 1) {
+      const rows = await AiKbDoc.find({ isGlobal: true }).sort({ updatedAt: -1 }).lean();
+      for (const row of rows) {
+        const secCount = Math.max(
+          1,
+          String(row.content || "").split(/\n##\s+/).length - 1 || 1,
+        );
+        customChunksTotal += secCount;
+        customDocs.push({
+          id: String(row._id),
+          title: row.title,
+          module: (VALID_MODULES[row.module] ?? "system") as KbModule,
+          route: row.route || "/guide",
+          source: "custom",
+          chunksCount: secCount,
+          preview: String(row.content || "").slice(0, 280),
+          updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : undefined,
+        });
+      }
+    }
+
+    return {
+      docs: [...customDocs, ...systemDocs],
+      totalChunks: baseChunks.length + customChunksTotal,
+    };
+  },
+
+  createCustomDoc: async (
+    userId: string,
+    input: {
+      title: string;
+      module?: KbModule;
+      route?: string;
+      content: string;
+    },
+  ) => {
+    if (!Types.ObjectId.isValid(userId)) {
+      throw new Error("USER_ID_INVALID");
+    }
+    const title = String(input.title || "").trim();
+    const content = String(input.content || "").trim();
+    if (!title || !content) {
+      throw new Error("DOC_TITLE_AND_CONTENT_REQUIRED");
+    }
+    const kbModule: KbModule =
+      (input.module && VALID_MODULES[input.module]) || "system";
+    const route = String(input.route || "/guide").trim() || "/guide";
+
+    const doc = await AiKbDoc.create({
+      userId: new Types.ObjectId(userId),
+      title,
+      module: kbModule,
+      route,
+      content,
+      isGlobal: true,
+    });
+    kbRetriever.clearCache();
+    return {
+      id: String(doc._id),
+      title: doc.title,
+      module: doc.module,
+      route: doc.route,
+      source: "custom" as const,
+      chunksCount: Math.max(1, content.split(/\n##\s+/).length - 1 || 1),
+      preview: content.slice(0, 280),
+      updatedAt: doc.updatedAt.toISOString(),
+    };
+  },
+
+  deleteCustomDoc: async (_userId: string, docId: string): Promise<boolean> => {
+    if (!Types.ObjectId.isValid(docId)) {
+      throw new Error("INVALID_ID");
+    }
+    const res = await AiKbDoc.findByIdAndDelete(new Types.ObjectId(docId));
+    if (res) kbRetriever.clearCache();
+    return Boolean(res);
   },
 };

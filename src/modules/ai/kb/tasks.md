@@ -2,11 +2,11 @@
 
 Route: `/tasks`
 
-## Tạo công việc mới và ước lượng thời gian
-- Vào trang [Công việc](/tasks) và nhấn nút **+ Thêm công việc**.
-- Điền các thông tin: **Tiêu đề**, **Mô tả**, **Mức ưu tiên** (Thấp / Trung bình / Cao / Khẩn cấp), **Ngày bắt đầu** và **Hạn chót (Deadline)**.
-- Nhập **Thời gian dự kiến** (ví dụ: `90m`, `2h`) và **Mục tiêu mỗi ngày** (ví dụ: `30-60 phút`) để thuật toán AI chia buổi và lên lịch chính xác hơn.
-- Có thể gắn **Thẻ (Tags)** để phân loại công việc theo môn học hoặc dự án.
+## Tạo công việc mới, Quick Add 1 dòng và 1-Click Xếp lịch
+- **Cách nhanh nhất (Quick Add 1 dòng)**: Ngay trên trang [Công việc](/tasks), gõ 1 câu tự nhiên vào ô **Thêm nhanh 1 dòng** — ví dụ: `"Ôn thi AWS 2h hạn T6 ưu tiên cao #hoc"`. Hệ thống tự nhận diện tiêu đề, thời lượng (`2h`, `1h30`, `90p`, `45 phút`), hạn chót (`hôm nay`, `ngày mai`, `T2..CN`, `dd/mm`), độ ưu tiên và `#tag`.
+  - Nhấn **Enter** hoặc **Thêm nhanh** để tạo ngay lập tức.
+  - Nhấn **Tạo & Xếp lịch** để 1-click vừa tạo công việc vừa chạy AI xếp ngay vào khe giờ trống tối ưu trên [Lịch](/calendar).
+- **Tạo chi tiết qua Modal**: Nhấn nút **+ Thêm công việc**, điền **Tiêu đề**, **Mô tả**, **Mức ưu tiên**, **Ngày bắt đầu**, **Hạn chót**, **Tags**. Ô **Thời gian dự kiến** không bắt buộc — nếu bỏ trống, **Hybrid Estimator** sẽ tự ước lượng dựa trên từ khóa, độ khó và lịch sử hoàn thành.
 
 ## Xem theo Danh sách và Bảng Kanban
 - Trang [Công việc](/tasks) hỗ trợ chuyển đổi giữa chế độ **Dạng danh sách** (bảng chi tiết) và **Bảng Kanban**.

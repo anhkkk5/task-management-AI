@@ -166,7 +166,10 @@ export class SlotFinder {
       }
     }
 
-    // Tìm gaps giữa các busy slots (thêm buffer linh hoạt)
+    const isBoundaryBlock = (taskId?: string) =>
+      taskId === "UNAVAILABLE" || taskId === "OUTSIDE_TEAM_ROUTINE";
+
+    // Tìm gaps giữa các busy slots (thêm buffer linh hoạt cho task thật, không cộng vào ranh giới khung giờ)
     for (let i = 0; i < mergedBusy.length - 1; i++) {
       // Tính duration của task vừa kết thúc
       const previousTaskDuration =
@@ -174,10 +177,13 @@ export class SlotFinder {
         (1000 * 60);
 
       // Tính buffer linh hoạt: < 40 phút → 10 phút, ≥ 40 phút → 15 phút
-      const adaptiveBuffer = AdaptiveBufferCalculator.calculateBuffer(
-        previousTaskDuration,
-        bufferMinutes,
-      );
+      const adaptiveBuffer =
+        bufferMinutes === 0 || isBoundaryBlock(mergedBusy[i].taskId)
+          ? 0
+          : AdaptiveBufferCalculator.calculateBuffer(
+              previousTaskDuration,
+              bufferMinutes,
+            );
 
       const currentEnd = new Date(
         mergedBusy[i].end.getTime() + adaptiveBuffer * 60 * 1000,

@@ -2,10 +2,12 @@
 
 Route: `/chat`, `/profile`, `/guide`
 
-## Chat AI toàn màn hình và Widget Chatbot nổi
-- Vào trang [Chat AI](/chat) từ menu bên trái để trò chuyện toàn màn hình, lưu lịch sử hội thoại theo ngày, đổi tên hoặc xóa cuộc trò chuyện qua menu **...**.
-- Trên các trang khác, nhấn nút tròn màu xanh ở góc dưới bên phải để mở **Widget Chatbot nổi** (có thể kéo thả vị trí và bôi đen đoạn trả lời của bot để bấm **Hỏi về đoạn này**).
-- Khi bạn yêu cầu xếp lịch hoặc thay đổi thói quen qua chat (ví dụ: *"xếp lịch học 3 buổi/tuần"* hoặc *"tạo công việc mua sắm 20h-22h"*), AI sẽ tự kiểm tra lịch rảnh/bận và hiển thị thẻ xác nhận để áp dụng trực tiếp lên [Lịch](/calendar).
+## TaskMind AI Agent, Kho Tài Liệu Hệ Thống và Widget Chatbot
+- Vào trang [Chat AI](/chat) từ menu bên trái để làm việc với **TaskMind AI Agent** — trợ lý thông minh kết hợp **Hybrid RAG (BM25 + Vector RRF)** và **ReAct Tool-Calling**.
+- Agent tự động tra cứu **Kho Tài Liệu Hệ Thống** trước khi trả lời câu hỏi về sản phẩm, đính kèm **Nguồn trích dẫn (Citations)** có thể bấm chuyển thẳng sang trang tính năng tương ứng, đồng thời hiển thị **Nhật ký thực thi (Agent Trace)** các công cụ đã gọi.
+- Agent có thể trực tiếp thực thi công cụ trên dữ liệu thật của bạn: đọc danh sách công việc đang có/quá hạn, kiểm tra lịch bận/rảnh 7 ngày, tạo công việc mới, đề xuất lịch, và chạy **Xếp đều Sprint tuần** cho các nhóm đã gắn với khung giờ **đi làm**.
+- **Quản trị viên (Admin)** có quyền xem và bổ sung tài liệu mới vào **Kho Tài Liệu Hệ Thống (RAG)** ngay tại trang [Quản trị](/admin) hoặc trên [Chat AI](/chat) để toàn bộ người dùng được Agent trả lời theo tài liệu mới nhất.
+- Trên các trang khác, nhấn nút tròn màu xanh ở góc dưới bên phải để mở **Widget Chatbot nổi** (hỗ trợ bôi đen đoạn trả lời để bấm **Hỏi về đoạn này**).
 
 ## Thiết lập Thói quen làm việc (User Habits) và Hồ sơ cá nhân
 - Bấm vào Avatar của bạn ở góc dưới bên trái menu để vào trang [Hồ sơ cá nhân](/profile).
