@@ -92,6 +92,55 @@ const SYNONYM_EXPANSIONS: Array<{ pattern: RegExp; extra: string }> = [
     pattern: /\b(mcp|rag|agent|kien truc|thuat toan|edf|hybrid)\b/g,
     extra: "kien truc he thong taskmind ai agent hybrid rag mcp",
   },
+  {
+    pattern:
+      /\b(trong chat|khung chat|them lich|sua lich|chinh sua lich|doi lich|huy lich|xich lep|sua linh|doi gio)\b/g,
+    extra:
+      "them lich chinh sua doi gio huy lich truc tiep trong khung chat ai tao cong viec the dieu chinh lich",
+  },
+];
+
+const TYPO_SLANG_RULES: Array<{ pattern: RegExp; replacement: string }> = [
+  // Repeated Vietnamese digraph stutters (e.g. "ththu" -> "thu", "nhnhom" -> "nhom")
+  { pattern: /\b(th|ch|nh|ng|tr|ph|kh|gh)\1/g, replacement: "$1" },
+  // 3+ repeated letters (e.g. "lichhh" -> "lich", "suaaa" -> "sua")
+  { pattern: /([a-z])\1{2,}/g, replacement: "$1" },
+  // Glued weekday / shorthand dates
+  { pattern: /\bthu([2-7])\b/g, replacement: "thu $1" },
+  { pattern: /\bt([2-7])\b/g, replacement: "thu $1" },
+  { pattern: /\bcn\b/g, replacement: "chu nhat" },
+  { pattern: /\b(hnay|hmnay)\b/g, replacement: "hom nay" },
+  { pattern: /\b(nmai|ngmai|ngy mai)\b/g, replacement: "ngay mai" },
+  // Teencode & Vietnamese chat shorthand
+  { pattern: /\b(ntn|nhtn)\b/g, replacement: "nhu the nao" },
+  { pattern: /\b(kieu j|kieu gi|lam ntn|lm sao|sao vay|sao nhi)\b/g, replacement: "lam sao" },
+  { pattern: /\b(dc|dk|duocj|dcj)\b/g, replacement: "duoc" },
+  { pattern: /\b(ko|kh|hok|hong|khog|khng|k0|k)\b/g, replacement: "khong" },
+  { pattern: /\blm\b/g, replacement: "lam" },
+  { pattern: /\bvs\b/g, replacement: "voi" },
+  { pattern: /\b(hdsd|hdan|huongdan)\b/g, replacement: "huong dan" },
+  { pattern: /\bj\b/g, replacement: "gi" },
+  // Common fast-typing domain typos & spoonerisms ("nói lái")
+  { pattern: /\b(ththu|thhu|tthu|thuu)\b/g, replacement: "thu" },
+  { pattern: /\b(lih|lic|lihc|lcih|lichh|lichj|linh)\b/g, replacement: "lich" },
+  { pattern: /\b(xpe|xepp|sep|xich)\b/g, replacement: "xep" },
+  { pattern: /\b(lep)\b/g, replacement: "lich" },
+  { pattern: /\b(chih|chnh|chinhh)\b/g, replacement: "chinh" },
+  { pattern: /\b(suaa|sura)\b/g, replacement: "sua" },
+  { pattern: /\b(thme|themm)\b/g, replacement: "them" },
+  { pattern: /\b(nhm|nhmo|nohm|nhomm)\b/g, replacement: "nhom" },
+  { pattern: /\b(khug|khungg)\b/g, replacement: "khung" },
+  { pattern: /\b(caht|chta|chatt)\b/g, replacement: "chat" },
+  { pattern: /\b(cviec|viecj|veic|viecc)\b/g, replacement: "cong viec" },
+  { pattern: /\b(taks|tsak|taskk)\b/g, replacement: "task" },
+  { pattern: /\b(huyy|hyu)\b/g, replacement: "huy" },
+  { pattern: /\b(rahn|rnah|ranhh)\b/g, replacement: "ranh" },
+  { pattern: /\b(ngih|ngi)\b/g, replacement: "nghi" },
+  { pattern: /\b(calender|caledar|calendr)\b/g, replacement: "calendar" },
+  { pattern: /\b(routien|rountine|rotine)\b/g, replacement: "routine" },
+  { pattern: /\b(spritn|srpint)\b/g, replacement: "sprint" },
+  { pattern: /\b(kaban|kanbn)\b/g, replacement: "kanban" },
+  { pattern: /\b(noti|thongbao|thog bao)\b/g, replacement: "thong bao" },
 ];
 
 export const normalizeKbText = (text: string): string =>
@@ -100,18 +149,71 @@ export const normalizeKbText = (text: string): string =>
     .replace(/đ/g, "d")
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9/\s_-]/g, " ")
+    .replace(/[^a-z0-9:/\s_-]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 
+export const cleanTypoAndSlang = (normalizedText: string): string => {
+  let out = normalizedText;
+  for (const rule of TYPO_SLANG_RULES) {
+    out = out.replace(rule.pattern, rule.replacement);
+  }
+  return out.replace(/\s+/g, " ").trim();
+};
+
+/**
+ * Fast Damerau-Levenshtein distance <= 1 check (1 insert/delete/replace or
+ * 1 adjacent transposition) so unseen typos still match KB tokens.
+ */
+export const isWithinEditDistanceOne = (a: string, b: string): boolean => {
+  if (a === b) return true;
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > 1) return false;
+
+  if (la === lb) {
+    let diff1 = -1;
+    let diff2 = -1;
+    for (let i = 0; i < la; i++) {
+      if (a[i] !== b[i]) {
+        if (diff1 === -1) diff1 = i;
+        else if (diff2 === -1) diff2 = i;
+        else return false;
+      }
+    }
+    if (diff2 === -1) return true; // 1 substitution
+    // Adjacent transposition (e.g. "chih" vs "chinh" is len diff, "spritn" vs "sprint")
+    return diff2 === diff1 + 1 && a[diff1] === b[diff2] && a[diff2] === b[diff1];
+  }
+
+  // Insertion / deletion (length diff === 1)
+  const shorter = la < lb ? a : b;
+  const longer = la < lb ? b : a;
+  let i = 0;
+  let j = 0;
+  let skipped = false;
+  while (i < shorter.length && j < longer.length) {
+    if (shorter[i] === longer[j]) {
+      i++;
+      j++;
+    } else if (!skipped) {
+      skipped = true;
+      j++;
+    } else {
+      return false;
+    }
+  }
+  return true;
+};
+
 const tokenize = (normalizedText: string): string[] =>
   normalizedText
-    .split(/[\s/_-]+/)
+    .split(/[\s:/_-]+/)
     .map((t) => t.trim())
     .filter((t) => t.length >= 2);
 
 const expandQueryTokens = (query: string): { normalized: string; tokens: string[] } => {
-  let normalized = normalizeKbText(query);
+  const normalized = cleanTypoAndSlang(normalizeKbText(query));
   const extras: string[] = [];
   for (const rule of SYNONYM_EXPANSIONS) {
     if (rule.pattern.test(normalized)) {
@@ -124,6 +226,31 @@ const expandQueryTokens = (query: string): { normalized: string; tokens: string[
     normalized,
     tokens: Array.from(new Set(tokenize(expanded))),
   };
+};
+
+const sanitizeKbRoute = (rawRoute: string | undefined, fallback: string): string => {
+  const cleaned = String(rawRoute || "")
+    .replace(/`/g, "")
+    .split(/[,|]/)[0]
+    .trim();
+  return cleaned.startsWith("/") ? cleaned : fallback;
+};
+
+const inferSectionRoute = (
+  body: string,
+  fileRawRoute: string | undefined,
+  fallback: string,
+): string => {
+  const defaultRoute = sanitizeKbRoute(fileRawRoute, fallback);
+  // If a KB file spans multiple pages (e.g. "/chat, /profile, /guide"), pick the
+  // first internal route referenced inside this section so citations jump accurately.
+  if (fileRawRoute && fileRawRoute.includes(",")) {
+    const linkMatch = body.match(
+      /\]\((\/(?:tasks|calendar|teams|notifications|chat|profile|guide|admin))\)/,
+    );
+    if (linkMatch?.[1]) return linkMatch[1];
+  }
+  return defaultRoute;
 };
 
 const resolveKbDir = (): string | null => {
@@ -162,7 +289,8 @@ const loadKbIndex = (): KbChunk[] => {
     const raw = fs.readFileSync(path.join(kbDir, file), "utf8");
 
     const routeMatch = raw.match(/^Route:\s*(.+)$/m);
-    const route = routeMatch ? routeMatch[1].trim() : `/${kbModule}`;
+    const rawFileRoute = routeMatch ? routeMatch[1].trim() : undefined;
+    const fallbackRoute = `/${kbModule === "chat-and-profile" ? "chat" : kbModule === "system" ? "guide" : kbModule}`;
 
     const sections = raw.split(/\n##\s+/);
     // Skip preamble before the first ## section
@@ -173,6 +301,7 @@ const loadKbIndex = (): KbChunk[] => {
       const body = (nlIdx === -1 ? "" : sec.slice(nlIdx + 1)).trim();
       if (!title || !body) continue;
 
+      const route = inferSectionRoute(body, rawFileRoute, fallbackRoute);
       const normalizedTitle = normalizeKbText(title);
       const titleTokens = tokenize(normalizedTitle);
       const contentTokens = tokenize(normalizeKbText(`${kbModule} ${title} ${body}`));
@@ -207,12 +336,36 @@ const loadKbIndex = (): KbChunk[] => {
   return cachedChunks;
 };
 
+const resolveFuzzyToken = (
+  qt: string,
+  dfMap: Map<string, number>,
+): { token: string; weight: number } | null => {
+  if ((dfMap.get(qt) || 0) > 0) return { token: qt, weight: 1.0 };
+  if (qt.length < 4 || /^\d+$/.test(qt)) return null;
+
+  let bestToken: string | null = null;
+  let bestDf = 0;
+  for (const [vocab, df] of dfMap.entries()) {
+    if (Math.abs(vocab.length - qt.length) > 1) continue;
+    if (vocab[0] !== qt[0] && vocab[vocab.length - 1] !== qt[qt.length - 1]) {
+      continue;
+    }
+    if (isWithinEditDistanceOne(qt, vocab) && df > bestDf) {
+      bestToken = vocab;
+      bestDf = df;
+    }
+  }
+  return bestToken ? { token: bestToken, weight: 0.78 } : null;
+};
+
 const scoreBm25 = (
   chunk: KbChunk,
   queryNormalized: string,
   queryTokens: string[],
   preferredModule: KbModule | undefined,
   totalDocs: number,
+  dfMap: Map<string, number> = cachedDocFreq,
+  avgContentLen: number = cachedAvgContentLen,
 ): number => {
   if (queryTokens.length === 0 || totalDocs === 0) return 0;
 
@@ -228,17 +381,19 @@ const scoreBm25 = (
 
   let score = 0;
   for (const qt of queryTokens) {
-    const df = cachedDocFreq.get(qt) || 0;
+    const resolved = resolveFuzzyToken(qt, dfMap);
+    if (!resolved) continue;
+    const df = dfMap.get(resolved.token) || 0;
     if (df === 0) continue;
 
     const idf = Math.log((totalDocs - df + 0.5) / (df + 0.5) + 1);
-    const tf = contentTf.get(qt) || 0;
+    const tf = contentTf.get(resolved.token) || 0;
     if (tf > 0) {
-      const denom = tf + k1 * (1 - b + (b * docLen) / cachedAvgContentLen);
-      score += idf * ((tf * (k1 + 1)) / denom);
+      const denom = tf + k1 * (1 - b + (b * docLen) / avgContentLen);
+      score += resolved.weight * idf * ((tf * (k1 + 1)) / denom);
     }
-    if (titleSet.has(qt)) {
-      score += idf * 2.5;
+    if (titleSet.has(resolved.token)) {
+      score += resolved.weight * idf * 2.5;
     }
   }
 
@@ -426,35 +581,15 @@ export const kbRetriever = {
       if (customChunks.length === 0) {
         return scoreBm25(chunk, normalized, tokens, undefined, chunks.length);
       }
-      if (tokens.length === 0) return 0;
-      const k1 = 1.5;
-      const b = 0.75;
-      const docLen = Math.max(1, chunk.contentTokens.length);
-      const contentTf = new Map<string, number>();
-      for (const tok of chunk.contentTokens) {
-        contentTf.set(tok, (contentTf.get(tok) || 0) + 1);
-      }
-      const titleSet = new Set(chunk.titleTokens);
-      let score = 0;
-      for (const qt of tokens) {
-        const df = dynamicDf.get(qt) || 0;
-        if (df === 0) continue;
-        const idf = Math.log((chunks.length - df + 0.5) / (df + 0.5) + 1);
-        const tf = contentTf.get(qt) || 0;
-        if (tf > 0) {
-          const denom = tf + k1 * (1 - b + (b * docLen) / dynamicAvgLen);
-          score += idf * ((tf * (k1 + 1)) / denom);
-        }
-        if (titleSet.has(qt)) score += idf * 2.5;
-      }
-      const rawQueryWords = tokenize(normalized);
-      if (rawQueryWords.length >= 2) {
-        for (let i = 0; i < rawQueryWords.length - 1; i++) {
-          const bigram = `${rawQueryWords[i]} ${rawQueryWords[i + 1]}`;
-          if (chunk.normalizedTitle.includes(bigram)) score += 3.0;
-        }
-      }
-      return score;
+      return scoreBm25(
+        chunk,
+        normalized,
+        tokens,
+        undefined,
+        chunks.length,
+        dynamicDf,
+        dynamicAvgLen,
+      );
     };
 
     const topK = options?.topK ?? 3;

@@ -3,47 +3,63 @@ import dotenv from "dotenv";
 // Server entry point - auto reloaded
 dotenv.config();
 
-import http from "http";
+import type { NextFunction, Request, Response } from "express";
 import { createApp } from "./app";
 import { connect } from "./config/database";
 import path from "path";
 import SwaggerParser from "@apidevtools/swagger-parser";
 import swaggerUi from "swagger-ui-express";
-import { initChatGateway } from "./modules/chat/chat.gateway";
 import { reminderCronService } from "./modules/notification/reminder.cron";
 import { cacheCleanupService } from "./services/cache-cleanup.service";
 import { initCronJobs } from "./services/cron.service";
 import { startNotificationWorker } from "./modules/notification/notification.worker";
+
+const mountSwaggerDocs = (app: ReturnType<typeof createApp>) => {
+  let cachedMiddleware: ReturnType<typeof swaggerUi.setup> | null = null;
+  let loadingPromise: Promise<ReturnType<typeof swaggerUi.setup>> | null = null;
+
+  const ensureSwagger = async () => {
+    if (cachedMiddleware) return cachedMiddleware;
+    if (!loadingPromise) {
+      const openApiPath = path.resolve(process.cwd(), "openapi", "openapi.yml");
+      loadingPromise = SwaggerParser.dereference(openApiPath)
+        .then((openApi) => {
+          cachedMiddleware = swaggerUi.setup(openApi as object, {
+            swaggerOptions: { persistAuthorization: true },
+          });
+          return cachedMiddleware;
+        })
+        .catch((err) => {
+          loadingPromise = null;
+          throw err;
+        });
+    }
+    return loadingPromise;
+  };
+
+  app.use(
+    "/docs",
+    swaggerUi.serve,
+    (req: Request, res: Response, next: NextFunction) => {
+      ensureSwagger()
+        .then((mw) => mw(req, res, next))
+        .catch((err) => next(err));
+    },
+  );
+};
 
 const bootstrap = async (): Promise<void> => {
   await connect();
 
   const app = createApp();
 
-  // Create HTTP server for Socket.IO
-  const server = http.createServer(app);
-
-  // Initialize Socket.IO gateway
-  initChatGateway(server);
-  console.log("Socket.IO gateway initialized");
-
-  const openApiPath = path.resolve(process.cwd(), "openapi", "openapi.yml");
-  const openApi = (await SwaggerParser.dereference(openApiPath)) as object;
-  app.use(
-    "/docs",
-    swaggerUi.serve,
-    swaggerUi.setup(openApi, {
-      swaggerOptions: {
-        persistAuthorization: true,
-      },
-    }),
-  );
+  // Mount Swagger lazily so Render cold starts don't block parsing OpenAPI YAML
+  mountSwaggerDocs(app);
 
   const port: number | string = process.env.PORT || 3002;
 
-  server.listen(port, () => {
+  app.listen(port, () => {
     console.log(`App listening on port ${port}`);
-    console.log(`Socket.IO ready for realtime chat`);
 
     // Start reminder cron job
     reminderCronService.start();

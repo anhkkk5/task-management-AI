@@ -47,6 +47,16 @@ export const uploadImageBuffer = async (
   });
 };
 
+export const deleteImageAsset = async (publicId?: string): Promise<void> => {
+  if (!publicId) return;
+  try {
+    ensureConfigured();
+    await cloudinary.uploader.destroy(publicId, { resource_type: "image" });
+  } catch (err) {
+    console.warn("[Cloudinary] Failed to delete old image asset:", publicId, err);
+  }
+};
+
 export const uploadVideoBuffer = async (
   buffer: Buffer,
   opts: { folder: string; publicId?: string },

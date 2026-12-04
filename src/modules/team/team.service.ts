@@ -14,7 +14,6 @@ import {
 import { taskService } from "../task/task.service";
 import { notificationService } from "../notification/notification.service";
 import { NotificationType } from "../notification/notification.model";
-import { getChatGateway } from "../chat/chat.gateway";
 
 export type CreateTeamDto = {
   name: string;
@@ -187,35 +186,6 @@ const invalidateTaskListCacheForUser = async (
     }
   } catch (_err) {
     return;
-  }
-};
-
-const emitTeamTaskChanged = (params: {
-  team: TeamDoc;
-  teamId: string;
-  taskId: string;
-  action:
-    | "created"
-    | "updated"
-    | "status_changed"
-    | "deleted"
-    | "assigned"
-    | "unassigned";
-  actorId: string;
-}) => {
-  const chatGateway = getChatGateway();
-  if (!chatGateway) return;
-
-  const payload = {
-    teamId: params.teamId,
-    taskId: params.taskId,
-    action: params.action,
-    actorId: params.actorId,
-    at: new Date().toISOString(),
-  };
-
-  for (const member of params.team.members) {
-    chatGateway.emitToUser(String(member.userId), "team:task:changed", payload);
   }
 };
 
@@ -458,6 +428,33 @@ export class TeamService {
       throw { status: 403, message: "Chỉ owner mới có thể xóa team" };
     team.isArchived = true;
     await team.save();
+
+    // Ẩn toàn bộ công việc thuộc nhóm đã xóa khỏi danh sách /tasks & lịch của thành viên
+    const teamTasks = await Task.find({
+      "teamAssignment.teamId": team._id,
+      isArchived: { $ne: true },
+    })
+      .select({ userId: 1, "teamAssignment.assigneeId": 1 })
+      .lean();
+
+    await Task.updateMany(
+      { "teamAssignment.teamId": team._id },
+      { $set: { isArchived: true } },
+    );
+
+    const affectedUserIds = new Set<string>();
+    for (const m of team.members) affectedUserIds.add(m.userId.toString());
+    for (const t of teamTasks as any[]) {
+      if (t.userId) affectedUserIds.add(String(t.userId));
+      if (t.teamAssignment?.assigneeId) {
+        affectedUserIds.add(String(t.teamAssignment.assigneeId));
+      }
+    }
+    await Promise.all(
+      Array.from(affectedUserIds).map((uid) =>
+        invalidateTaskListCacheForUser(uid),
+      ),
+    );
   }
 
   async removeMember(
@@ -629,14 +626,6 @@ export class TeamService {
       });
     }
 
-    emitTeamTaskChanged({
-      team,
-      teamId,
-      taskId: String(task._id),
-      action: "assigned",
-      actorId: assignerId,
-    });
-
     return task;
   }
 
@@ -722,14 +711,6 @@ export class TeamService {
       });
     }
 
-    emitTeamTaskChanged({
-      team,
-      teamId,
-      taskId: String(task._id),
-      action: "created",
-      actorId: requesterId,
-    });
-
     return task;
   }
 
@@ -749,14 +730,6 @@ export class TeamService {
     task.teamAssignment = undefined;
     await task.save();
     await invalidateTaskListCacheForUser(task.userId?.toString());
-
-    emitTeamTaskChanged({
-      team,
-      teamId,
-      taskId: String(task._id),
-      action: "unassigned",
-      actorId: requesterId,
-    });
 
     return task;
   }
@@ -997,14 +970,6 @@ export class TeamService {
       });
     }
 
-    emitTeamTaskChanged({
-      team,
-      teamId,
-      taskId: String(task._id),
-      action: "updated",
-      actorId: requesterId,
-    });
-
     return task;
   }
 
@@ -1073,14 +1038,6 @@ export class TeamService {
       ),
     );
 
-    emitTeamTaskChanged({
-      team,
-      teamId,
-      taskId: String(task._id),
-      action: "status_changed",
-      actorId: requesterId,
-    });
-
     return task;
   }
 
@@ -1102,17 +1059,8 @@ export class TeamService {
     }
 
     const deletedUserId = task.userId?.toString();
-    const deletedTaskId = String(task._id);
     await Task.deleteOne({ _id: task._id });
     await invalidateTaskListCacheForUser(deletedUserId);
-
-    emitTeamTaskChanged({
-      team,
-      teamId,
-      taskId: deletedTaskId,
-      action: "deleted",
-      actorId: requesterId,
-    });
 
     return { message: "Đã xóa công việc nhóm" };
   }

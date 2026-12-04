@@ -111,36 +111,79 @@ const resolveGroqModel = (inputModel?: string): string => {
   const lower = candidate.toLowerCase();
   if (
     candidate &&
-    !lower.includes("gpt-") &&
-    !lower.includes("gemini")
+    (lower.startsWith("openai/gpt-oss") ||
+      (!lower.includes("gpt-") && !lower.includes("gemini")))
   ) {
     return candidate;
   }
-  return (process.env.GROQ_MODEL || "llama-3.1-8b-instant").trim();
+  return (process.env.GROQ_MODEL || "openai/gpt-oss-20b").trim();
+};
+
+const resolveGroqToolModel = (inputModel?: string): string => {
+  const candidate = (inputModel || "").trim();
+  const lower = candidate.toLowerCase();
+  if (
+    candidate &&
+    (lower.startsWith("openai/gpt-oss") ||
+      (!lower.includes("gpt-") && !lower.includes("gemini")))
+  ) {
+    return candidate;
+  }
+  return (
+    process.env.GROQ_TOOL_MODEL ||
+    process.env.GROQ_MODEL ||
+    "openai/gpt-oss-20b"
+  ).trim();
+};
+
+const openAiClientPool = new Map<string, OpenAI>();
+const getOpenAiCompatClient = (apiKey: string, baseURL?: string): OpenAI => {
+  const key = `${baseURL || "openai"}::${apiKey.slice(-8)}`;
+  const cached = openAiClientPool.get(key);
+  if (cached) return cached;
+  const client = new OpenAI({
+    apiKey,
+    ...(baseURL ? { baseURL } : {}),
+    timeout: 25_000,
+    maxRetries: 0,
+  });
+  openAiClientPool.set(key, client);
+  return client;
 };
 
 const groqChat = async (input: AiChatInput): Promise<AiChatResult> => {
-  const apiKey = process.env.GROQ_API_KEY || "";
+  const apiKey = (process.env.GROQ_API_KEY || "").trim();
   if (!apiKey) throw new Error("GROQ_API_KEY_MISSING");
 
-  const client = new OpenAI({
+  const client = getOpenAiCompatClient(
     apiKey,
-    baseURL: process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
-  });
+    process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
+  );
 
   const model = resolveGroqModel(input.model);
+  const isGptOss = model.toLowerCase().includes("gpt-oss");
+  const effectiveMaxTokens =
+    input.maxTokens !== undefined
+      ? isGptOss
+        ? Math.max(input.maxTokens + 800, 1536)
+        : input.maxTokens
+      : undefined;
 
   try {
     const response = await client.chat.completions.create({
       model,
       messages: input.messages as any,
       temperature: input.temperature,
-      max_tokens: input.maxTokens,
+      max_tokens: effectiveMaxTokens,
+      ...(isGptOss ? ({ reasoning_effort: "low" } as any) : {}),
       ...(input.responseFormat === "json_object"
         ? { response_format: { type: "json_object" as const } }
         : {}),
     });
     const content = response.choices?.[0]?.message?.content ?? "";
+    if (!content.trim()) {
+      throw new Error("GROQ_EMPTY_RESPONSE");
+    }
     return {
       content,
       model: response.model,
@@ -163,22 +206,30 @@ const groqChat = async (input: AiChatInput): Promise<AiChatResult> => {
 const groqChatStream = async function* (
   input: AiChatInput,
 ): AsyncGenerator<AiChatStreamEvent> {
-  const apiKey = process.env.GROQ_API_KEY || "";
+  const apiKey = (process.env.GROQ_API_KEY || "").trim();
   if (!apiKey) throw new Error("GROQ_API_KEY_MISSING");
 
-  const client = new OpenAI({
+  const client = getOpenAiCompatClient(
     apiKey,
-    baseURL: process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
-  });
+    process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
+  );
 
   const model = resolveGroqModel(input.model);
+  const isGptOss = model.toLowerCase().includes("gpt-oss");
+  const effectiveMaxTokens =
+    input.maxTokens !== undefined
+      ? isGptOss
+        ? Math.max(input.maxTokens + 800, 1536)
+        : input.maxTokens
+      : undefined;
 
   try {
     const stream = await client.chat.completions.create({
       model,
       messages: input.messages as any,
       temperature: input.temperature,
-      max_tokens: input.maxTokens,
+      max_tokens: effectiveMaxTokens,
+      ...(isGptOss ? ({ reasoning_effort: "low" } as any) : {}),
       stream: true,
     });
 
@@ -390,10 +441,10 @@ const geminiChatStream = async function* (
 const hasOpenAiKey = (): boolean => !!(process.env.OPENAI_API_KEY || "").trim();
 
 const openaiChat = async (input: AiChatInput): Promise<AiChatResult> => {
-  const apiKey = process.env.OPENAI_API_KEY || "";
+  const apiKey = (process.env.OPENAI_API_KEY || "").trim();
   if (!apiKey) throw new Error("OPENAI_API_KEY_MISSING");
 
-  const client = new OpenAI({ apiKey });
+  const client = getOpenAiCompatClient(apiKey);
   const model = resolveOpenAiModel(input.model);
 
   try {
@@ -429,10 +480,10 @@ const openaiChat = async (input: AiChatInput): Promise<AiChatResult> => {
 const openaiChatStream = async function* (
   input: AiChatInput,
 ): AsyncGenerator<AiChatStreamEvent> {
-  const apiKey = process.env.OPENAI_API_KEY || "";
+  const apiKey = (process.env.OPENAI_API_KEY || "").trim();
   if (!apiKey) throw new Error("OPENAI_API_KEY_MISSING");
 
-  const client = new OpenAI({ apiKey });
+  const client = getOpenAiCompatClient(apiKey);
   const model = resolveOpenAiModel(input.model);
 
   try {
@@ -463,10 +514,10 @@ const openaiChatStream = async function* (
 const openaiChatWithTools = async (
   input: AiChatInput,
 ): Promise<AiChatResult> => {
-  const apiKey = process.env.OPENAI_API_KEY || "";
+  const apiKey = (process.env.OPENAI_API_KEY || "").trim();
   if (!apiKey) throw new Error("OPENAI_API_KEY_MISSING");
 
-  const client = new OpenAI({ apiKey });
+  const client = getOpenAiCompatClient(apiKey);
   const model = resolveOpenAiModel(input.model);
 
   try {
@@ -526,15 +577,69 @@ type ProviderName = "openai" | "groq" | "gemini";
 const hasGroqKey = (): boolean => !!(process.env.GROQ_API_KEY || "").trim();
 const hasGeminiKey = (): boolean => !!(process.env.GEMINI_API_KEY || "").trim();
 
+const PROVIDER_COOLDOWN_MS = 5 * 60 * 1000;
+const providerCooldownUntil = new Map<ProviderName, number>();
+
+const markProviderCooldown = (provider: ProviderName, err: any) => {
+  const msg = String(err?.message || "");
+  const status = err?.status ?? err?.response?.status;
+  if (
+    msg.includes("RATE_LIMIT") ||
+    msg.includes("UNAUTHORIZED") ||
+    status === 429 ||
+    status === 401 ||
+    status === 403
+  ) {
+    providerCooldownUntil.set(provider, Date.now() + PROVIDER_COOLDOWN_MS);
+  }
+};
+
+const isProviderInCooldown = (provider: ProviderName): boolean => {
+  const until = providerCooldownUntil.get(provider);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    providerCooldownUntil.delete(provider);
+    return false;
+  }
+  return true;
+};
+
 /**
- * Provider order: prefer OpenAI (gpt-4o-mini), then Groq, then Gemini.
+ * Provider order:
+ * - Default: Groq first (sub-second LPU inference), then OpenAI, then Gemini.
+ * - Optional override via AI_PREFERRED_PROVIDER ("groq" | "openai" | "gemini").
+ * - Any provider currently on 429/401 cooldown is moved to the back (0ms overhead).
  */
 const resolveProviderOrder = (_purpose?: AiChatPurpose): ProviderName[] => {
-  const order: ProviderName[] = [];
-  if (hasOpenAiKey()) order.push("openai");
-  if (hasGroqKey()) order.push("groq");
-  if (hasGeminiKey()) order.push("gemini");
-  return order;
+  const preferred = (process.env.AI_PREFERRED_PROVIDER || "groq")
+    .trim()
+    .toLowerCase();
+
+  const baseOrder: ProviderName[] = [];
+  const pushIfConfigured = (p: ProviderName) => {
+    if (baseOrder.includes(p)) return;
+    if (p === "groq" && hasGroqKey()) baseOrder.push("groq");
+    if (p === "openai" && hasOpenAiKey()) baseOrder.push("openai");
+    if (p === "gemini" && hasGeminiKey()) baseOrder.push("gemini");
+  };
+
+  if (preferred === "openai") {
+    pushIfConfigured("openai");
+    pushIfConfigured("groq");
+    pushIfConfigured("gemini");
+  } else if (preferred === "gemini") {
+    pushIfConfigured("gemini");
+    pushIfConfigured("groq");
+    pushIfConfigured("openai");
+  } else {
+    pushIfConfigured("groq");
+    pushIfConfigured("openai");
+    pushIfConfigured("gemini");
+  }
+
+  const healthy = baseOrder.filter((p) => !isProviderInCooldown(p));
+  const cooled = baseOrder.filter((p) => isProviderInCooldown(p));
+  return [...healthy, ...cooled];
 };
 
 const runChat = async (
@@ -575,7 +680,8 @@ const isRetriableError = (err: any): boolean => {
   if (
     msg.includes("RATE_LIMIT") ||
     msg.includes("UNAUTHORIZED") ||
-    msg.includes("API_KEY_MISSING")
+    msg.includes("API_KEY_MISSING") ||
+    msg.includes("EMPTY_RESPONSE")
   )
     return true;
   const lower = msg.toLowerCase();
@@ -587,6 +693,8 @@ const isRetriableError = (err: any): boolean => {
     lower.includes("too many requests") ||
     lower.includes("permission_denied") ||
     lower.includes("api key not valid") ||
+    lower.includes("model_not_found") ||
+    lower.includes("does not exist") ||
     lower.includes("connection error") ||
     lower.includes("fetch failed") ||
     lower.includes("econnreset") ||
@@ -595,32 +703,42 @@ const isRetriableError = (err: any): boolean => {
   )
     return true;
   const status = err?.status ?? err?.response?.status;
-  return status === 429 || status === 500 || status === 502 || status === 503;
+  return (
+    status === 404 ||
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503
+  );
 };
 
 const groqChatWithTools = async (input: AiChatInput): Promise<AiChatResult> => {
-  const apiKey = process.env.GROQ_API_KEY || "";
+  const apiKey = (process.env.GROQ_API_KEY || "").trim();
   if (!apiKey) throw new Error("GROQ_API_KEY_MISSING");
 
-  const client = new OpenAI({
+  const client = getOpenAiCompatClient(
     apiKey,
-    baseURL: process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
-  });
+    process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
+  );
 
   // gpt-oss-20b on Groq emits proper OpenAI tool_calls reliably; Llama models
   // frequently regress to `<function=NAME(...)></function>` text. Prefer OSS.
-  const model = (
-    input.model ||
-    process.env.GROQ_TOOL_MODEL ||
-    "openai/gpt-oss-20b"
-  ).trim();
+  const model = resolveGroqToolModel(input.model);
+  const isGptOss = model.toLowerCase().includes("gpt-oss");
+  const effectiveMaxTokens =
+    input.maxTokens !== undefined
+      ? isGptOss
+        ? Math.max(input.maxTokens + 800, 1536)
+        : input.maxTokens
+      : undefined;
 
   try {
     const response = await client.chat.completions.create({
       model,
       messages: input.messages as any,
       temperature: input.temperature,
-      max_tokens: input.maxTokens,
+      max_tokens: effectiveMaxTokens,
+      ...(isGptOss ? ({ reasoning_effort: "low" } as any) : {}),
       ...(input.tools && input.tools.length
         ? { tools: input.tools as any, tool_choice: input.toolChoice ?? "auto" }
         : {}),
@@ -669,18 +787,39 @@ const groqChatWithTools = async (input: AiChatInput): Promise<AiChatResult> => {
     // tool_calls). Salvage the call from `failed_generation` so the upstream
     // loop can still execute the tool.
     const code = err?.code || err?.error?.code;
+    const errMsg = String(err?.message || err?.error?.message || "");
     const failedGen: string | undefined =
       err?.error?.failed_generation ||
       err?.response?.data?.error?.failed_generation;
-    if (code === "tool_use_failed" && typeof failedGen === "string") {
-      const salvaged = salvageMalformedToolCall(failedGen);
-      if (salvaged) {
-        return {
-          content: "",
-          model,
-          toolCalls: [salvaged],
-        };
+    const isToolUseFailed =
+      code === "tool_use_failed" ||
+      (err?.status === 400 &&
+        errMsg.toLowerCase().includes("tool call validation failed"));
+
+    if (isToolUseFailed) {
+      const allowedNames = new Set(
+        (input.tools || []).map((t) => t.function.name),
+      );
+      if (typeof failedGen === "string") {
+        const salvaged = salvageMalformedToolCall(failedGen);
+        if (salvaged && allowedNames.has(salvaged.name)) {
+          return {
+            content: "",
+            model,
+            toolCalls: [salvaged],
+          };
+        }
       }
+      // Model hallucinated an undeclared tool (e.g. `json_schedule_action`) or emitted
+      // malformed tool syntax: retry once as plain chat without tools instead of 500.
+      console.warn(
+        `[aiProvider] Groq tool_use_failed (${errMsg.slice(0, 140)}), retrying without tools.`,
+      );
+      return await groqChat({
+        ...input,
+        tools: undefined,
+        toolChoice: undefined,
+      });
     }
 
     throw err;
@@ -747,6 +886,7 @@ export const aiProvider: AiProvider = {
         return await runChat(p, input);
       } catch (err) {
         lastErr = err;
+        markProviderCooldown(p, err);
         if (!isRetriableError(err)) throw err;
         console.warn(`[aiProvider] ${p} failed (${(err as any)?.message}).`);
       }
@@ -770,6 +910,7 @@ export const aiProvider: AiProvider = {
         return;
       } catch (err) {
         lastErr = err;
+        markProviderCooldown(p, err);
         if (emittedAnyDelta || !isRetriableError(err)) throw err;
         console.warn(
           `[aiProvider] stream ${p} failed (${(err as any)?.message}).`,
@@ -787,6 +928,7 @@ export const aiProvider: AiProvider = {
         return await runChatWithTools(p, input);
       } catch (err) {
         lastErr = err;
+        markProviderCooldown(p, err);
         if (!isRetriableError(err)) throw err;
         console.warn(
           `[aiProvider] chatWithTools ${p} failed (${(err as any)?.message}).`,

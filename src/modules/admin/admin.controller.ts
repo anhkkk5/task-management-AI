@@ -367,4 +367,122 @@ export const adminController = {
       }
     }
   },
+
+  getSiteLogo: async (_req: Request, res: Response): Promise<void> => {
+    try {
+      const { SystemSetting } = await import("./system-setting.model");
+      const setting = await SystemSetting.findOne({ key: "site_logo" }).lean();
+      const logoUrl =
+        typeof setting?.value?.url === "string" && setting.value.url.trim()
+          ? setting.value.url.trim()
+          : "/logo.svg";
+      const isCustom = logoUrl !== "/logo.svg";
+      res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
+      res.status(200).json({
+        ok: true,
+        logoUrl,
+        isCustom,
+        updatedAt: setting?.value?.updatedAt || setting?.updatedAt || null,
+      });
+    } catch (err) {
+      console.error("[AdminController] getSiteLogo error:", err);
+      res.status(200).json({
+        ok: true,
+        logoUrl: "/logo.svg",
+        isCustom: false,
+        updatedAt: null,
+      });
+    }
+  },
+
+  uploadSiteLogo: async (req: Request, res: Response): Promise<void> => {
+    const file = req.file;
+    if (!file || !file.buffer) {
+      res.status(400).json({ message: "Vui lòng chọn file ảnh logo" });
+      return;
+    }
+
+    try {
+      const { uploadImageBuffer, deleteImageAsset } = await import(
+        "../../services/cloudinary.service"
+      );
+      const { SystemSetting } = await import("./system-setting.model");
+
+      const previous = await SystemSetting.findOne({ key: "site_logo" }).lean();
+      const oldPublicId =
+        typeof previous?.value?.publicId === "string"
+          ? previous.value.publicId
+          : undefined;
+
+      const uploaded = await uploadImageBuffer(file.buffer, {
+        folder: "taskmind-brand",
+        publicId: `site_logo_${Date.now()}`,
+      });
+
+      const updatedAt = new Date();
+      await SystemSetting.findOneAndUpdate(
+        { key: "site_logo" },
+        {
+          $set: {
+            value: {
+              url: uploaded.url,
+              publicId: uploaded.publicId,
+              updatedAt,
+            },
+          },
+        },
+        { upsert: true, new: true },
+      );
+
+      if (oldPublicId && oldPublicId !== uploaded.publicId) {
+        void deleteImageAsset(oldPublicId);
+      }
+
+      res.status(200).json({
+        ok: true,
+        message: "Cập nhật logo hệ thống lên Cloudinary thành công",
+        logoUrl: uploaded.url,
+        isCustom: true,
+        updatedAt: updatedAt.toISOString(),
+      });
+    } catch (err: any) {
+      console.error("[AdminController] uploadSiteLogo error:", err);
+      res
+        .status(500)
+        .json({ message: err?.message || "Tải lên logo thất bại" });
+    }
+  },
+
+  resetSiteLogo: async (_req: Request, res: Response): Promise<void> => {
+    try {
+      const { deleteImageAsset } = await import(
+        "../../services/cloudinary.service"
+      );
+      const { SystemSetting } = await import("./system-setting.model");
+
+      const existing = await SystemSetting.findOneAndDelete({
+        key: "site_logo",
+      }).lean();
+      const oldPublicId =
+        typeof existing?.value?.publicId === "string"
+          ? existing.value.publicId
+          : undefined;
+      if (oldPublicId) {
+        void deleteImageAsset(oldPublicId);
+      }
+
+      res.status(200).json({
+        ok: true,
+        message: "Đã khôi phục logo mặc định của hệ thống",
+        logoUrl: "/logo.svg",
+        isCustom: false,
+        updatedAt: null,
+      });
+    } catch (err: any) {
+      console.error("[AdminController] resetSiteLogo error:", err);
+      res
+        .status(500)
+        .json({ message: err?.message || "Khôi phục logo mặc định thất bại" });
+    }
+  },
 };

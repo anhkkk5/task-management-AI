@@ -3,10 +3,25 @@ import { rateLimit, Store } from "express-rate-limit";
 import { RedisStore } from "rate-limit-redis";
 import { getRedis } from "../services/redis.service";
 
+const isLocalRedis = (): boolean => {
+  const host = (process.env.REDIS_HOST || "").trim().toLowerCase();
+  return host === "127.0.0.1" || host === "localhost";
+};
+
 /**
- * Tạo RedisStore an toàn với cơ chế fallback về MemoryStore nếu Redis không khả dụng
+ * Tạo RedisStore an toàn với cơ chế fallback về MemoryStore nếu Redis không khả dụng.
+ * Với globalLimiter trên cloud single-instance (Redis xa region như Render ↔ US-East),
+ * mặc định dùng MemoryStore trừ khi bật USE_REDIS_RATE_LIMIT=true để tránh +150-300ms cho MỌI API.
  */
-const createSafeStore = (prefix: string): Store | undefined => {
+const createSafeStore = (
+  prefix: string,
+  options?: { allowRemoteRedis?: boolean },
+): Store | undefined => {
+  const allowRemote =
+    options?.allowRemoteRedis || process.env.USE_REDIS_RATE_LIMIT === "true";
+  if (!allowRemote && !isLocalRedis()) {
+    return undefined;
+  }
   try {
     const redis = getRedis();
     return new RedisStore({
@@ -30,8 +45,10 @@ export const globalLimiter = rateLimit({
   max: 500,
   standardHeaders: true,
   legacyHeaders: false,
+  passOnStoreError: true,
+  skip: (req: Request) => req.path === "/healthz" || req.path === "/",
   validate: { xForwardedForHeader: false, default: false },
-  store: createSafeStore("global"),
+  store: createSafeStore("global", { allowRemoteRedis: false }),
   message: {
     success: false,
     message: "Hệ thống đang nhận quá nhiều yêu cầu từ bạn. Vui lòng thử lại sau.",
@@ -48,8 +65,9 @@ export const authLimiter = rateLimit({
   max: 15,
   standardHeaders: true,
   legacyHeaders: false,
+  passOnStoreError: true,
   validate: { xForwardedForHeader: false, default: false },
-  store: createSafeStore("auth"),
+  store: createSafeStore("auth", { allowRemoteRedis: true }),
   message: {
     success: false,
     message: "Bạn đã gửi quá nhiều yêu cầu xác thực. Vui lòng đợi 1 phút trước khi thử lại.",
@@ -66,6 +84,7 @@ export const aiLimiter = rateLimit({
   max: 20,
   standardHeaders: true,
   legacyHeaders: false,
+  passOnStoreError: true,
   validate: {
     keyGeneratorIpFallback: false,
     xForwardedForHeader: false,
@@ -78,7 +97,7 @@ export const aiLimiter = rateLimit({
     }
     return req.ip || "unknown";
   },
-  store: createSafeStore("ai"),
+  store: createSafeStore("ai", { allowRemoteRedis: true }),
   message: {
     success: false,
     message: "Bạn đang gửi yêu cầu AI quá nhanh. Vui lòng chờ một chút trước khi tiếp tục.",

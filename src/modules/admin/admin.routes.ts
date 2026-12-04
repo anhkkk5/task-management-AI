@@ -16,11 +16,55 @@ const videoUpload = multer({
   },
 });
 
-// Public GET guide video URL for all users
+const ALLOWED_LOGO_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/svg+xml",
+  "image/x-icon",
+  "image/vnd.microsoft.icon",
+]);
+
+const logoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 5 * 1024 * 1024, // 5MB max for brand logo
+  },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_LOGO_MIMES.has(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(
+        new Error(
+          "Định dạng ảnh không hỗ trợ. Vui lòng chọn PNG, JPG, WebP, SVG hoặc ICO.",
+        ),
+      );
+    }
+  },
+});
+
+const handleLogoUpload = (req: any, res: any, next: any) => {
+  logoUpload.single("logo")(req, res, (err: any) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
+      res.status(400).json({ message: "Ảnh logo vượt quá dung lượng tối đa 5MB" });
+      return;
+    }
+    res.status(400).json({ message: err?.message || "File ảnh logo không hợp lệ" });
+  });
+};
+
+// Public GET guide video URL & site logo for all users
 adminRouter.get("/guide-video", adminController.getGuideVideo);
+adminRouter.get("/site-logo", adminController.getSiteLogo);
 
 // All subsequent admin routes require authentication + admin role
 adminRouter.use(authMiddleware, adminMiddleware);
+
+// Only admin can upload/reset system brand logo on Cloudinary
+adminRouter.post("/site-logo", handleLogoUpload, adminController.uploadSiteLogo);
+adminRouter.delete("/site-logo", adminController.resetSiteLogo);
 
 // Only admin can upload/update guide video to Cloudinary or embed from YouTube
 adminRouter.post("/guide-video", videoUpload.single("video"), adminController.uploadGuideVideo);

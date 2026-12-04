@@ -1,6 +1,5 @@
 import { Types } from "mongoose";
 import { notificationRepository } from "./notification.repository";
-import { notificationGateway } from "./notification.gateway";
 import {
   NotificationType,
   NotificationPriority,
@@ -388,34 +387,16 @@ export const notificationService = {
 
     let publicNotification = toPublicNotification(notification);
 
-    let groupedEmitted = false;
     if (prefs.groupingEnabled) {
       try {
-        const groupResult = await applyGrouping(
+        await applyGrouping(
           new Types.ObjectId(data.userId),
           data.type,
           notification._id as Types.ObjectId,
         );
-        if (groupResult) {
-          // Hide this new notification → emit delete for its ID (FE will drop)
-          notificationGateway.emitDelete?.(
-            data.userId,
-            String(notification._id),
-          );
-          // Emit group parent (new or updated)
-          notificationGateway.emitToUser(
-            data.userId,
-            toPublicNotification(groupResult),
-          );
-          groupedEmitted = true;
-        }
       } catch (err) {
         console.error("[NotificationService] Grouping error:", err);
       }
-    }
-
-    if (!groupedEmitted && publicNotification.channels.inApp) {
-      notificationGateway.emitToUser(data.userId, publicNotification);
     }
 
     if (notification.channels.email) {
@@ -447,8 +428,6 @@ export const notificationService = {
       until,
     );
     if (!updated) return null;
-    // Emit realtime hide (FE removes from main list)
-    notificationGateway.emitDelete?.(userId, notificationId);
     return toPublicNotification(updated);
   },
 
@@ -461,9 +440,7 @@ export const notificationService = {
       new Types.ObjectId(userId),
     );
     if (!updated) return null;
-    const pub = toPublicNotification(updated);
-    notificationGateway.emitToUser(userId, pub);
-    return pub;
+    return toPublicNotification(updated);
   },
 
   listSnoozed: async (userId: string): Promise<PublicNotification[]> => {
@@ -494,16 +471,6 @@ export const notificationService = {
     if (!expired.length) return 0;
     const ids = expired.map((n: any) => n._id);
     await notificationRepository.clearExpiredSnoozes(ids);
-    for (const doc of expired) {
-      try {
-        notificationGateway.emitToUser(
-          String(doc.userId),
-          toPublicNotification(doc as any),
-        );
-      } catch (err) {
-        console.error("[NotificationService] resurrect emit error:", err);
-      }
-    }
     return expired.length;
   },
 
@@ -645,14 +612,7 @@ export const notificationService = {
     );
     if (!updated) return null;
 
-    const publicNotification = toPublicNotification(updated);
-
-    notificationGateway.emitReadUpdate(userId, {
-      notificationId: String(notificationId),
-      isRead: true,
-    });
-
-    return publicNotification;
+    return toPublicNotification(updated);
   },
 
   markAllAsRead: async (userId: string): Promise<void> => {

@@ -301,7 +301,6 @@ const taskSchema = new Schema<TaskDoc>(
       status: {
         type: String,
         enum: ["pending", "approved", "rejected"],
-        default: "pending",
       },
       reviewedBy: { type: Schema.Types.ObjectId },
       reviewedAt: { type: Date },

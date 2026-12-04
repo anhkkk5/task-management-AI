@@ -7,7 +7,6 @@ import authRouter from "./modules/auth/auth.routes";
 import userRouter from "./modules/user/user.routes";
 import taskRouter from "./modules/task/task.routes";
 import aiRouter from "./modules/ai/ai.routes";
-import chatRouter from "./modules/chat/chat.routes";
 import notificationRouter from "./modules/notification/notification.routes";
 import adminRouter from "./modules/admin/admin.routes";
 import scheduleTemplateRouter from "./modules/schedule-template/schedule-template.routes";
@@ -39,6 +38,9 @@ const getAllowedCorsOrigins = (): string[] => {
 export const createApp = (): Express => {
   const app: Express = express();
 
+  // Tin cậy reverse proxy (Render / Nginx) để rate-limiter & req.ip nhận đúng IP thật của user
+  app.set("trust proxy", 1);
+
   // 1. Security Headers (Bảo vệ HTTP headers tiêu chuẩn, cấu hình tương thích Swagger & frontend)
   app.use(
     helmet({
@@ -46,6 +48,16 @@ export const createApp = (): Express => {
       crossOriginResourcePolicy: { policy: "cross-origin" },
     }),
   );
+
+  // Healthcheck ưu tiên cao nhất, không chạm Redis / rate-limit (<1ms cho Render & UptimeRobot)
+  app.get("/", (_req, res) => {
+    res.send("hello");
+  });
+
+  app.get("/healthz", (_req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.json({ ok: true, ts: Date.now() });
+  });
 
   // 2. Global Rate Limiter (Chống DoS/DDoS diện rộng)
   app.use(globalLimiter);
@@ -85,19 +97,10 @@ export const createApp = (): Express => {
     next(err);
   }) as any);
 
-  app.get("/", (_req, res) => {
-    res.send("hello");
-  });
-
-  app.get("/healthz", (_req, res) => {
-    res.json({ ok: true, ts: Date.now() });
-  });
-
   app.use("/auth", authRouter);
   app.use("/users", userRouter);
   app.use("/tasks", taskRouter);
   app.use("/ai", aiRouter);
-  app.use("/chat", chatRouter);
   app.use("/notifications", notificationRouter);
   app.use("/admin", adminRouter);
   app.use("/schedule-templates", scheduleTemplateRouter);

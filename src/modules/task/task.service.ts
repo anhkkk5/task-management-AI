@@ -185,20 +185,21 @@ const toPublicTask = (t: any): PublicTask => {
       t.status !== "completed" &&
       t.status !== "cancelled"
     ),
-    extensionRequest: t.extensionRequest
-      ? {
-          requestedBy: String(t.extensionRequest.requestedBy),
-          requestedByName: t.extensionRequest.requestedByName,
-          requestedAt: t.extensionRequest.requestedAt,
-          requestedDeadline: t.extensionRequest.requestedDeadline,
-          reason: t.extensionRequest.reason,
-          status: t.extensionRequest.status,
-          reviewedBy: t.extensionRequest.reviewedBy
-            ? String(t.extensionRequest.reviewedBy)
-            : undefined,
-          reviewedAt: t.extensionRequest.reviewedAt,
-        }
-      : undefined,
+    extensionRequest:
+      t.extensionRequest && t.extensionRequest.requestedDeadline
+        ? {
+            requestedBy: String(t.extensionRequest.requestedBy),
+            requestedByName: t.extensionRequest.requestedByName,
+            requestedAt: t.extensionRequest.requestedAt,
+            requestedDeadline: t.extensionRequest.requestedDeadline,
+            reason: t.extensionRequest.reason,
+            status: t.extensionRequest.status,
+            reviewedBy: t.extensionRequest.reviewedBy
+              ? String(t.extensionRequest.reviewedBy)
+              : undefined,
+            reviewedAt: t.extensionRequest.reviewedAt,
+          }
+        : undefined,
     createdAt: t.createdAt,
     updatedAt: t.updatedAt,
   };

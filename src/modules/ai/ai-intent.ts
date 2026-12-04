@@ -12,6 +12,12 @@ const LANG_NAMES: Record<Lang, string> = {
 };
 
 // ─── Detect user language from message ───────────────────────────────────────
+const VI_ASCII_TOKEN_RE =
+  /\b(toi|minh|ban|anh|chi|em|khong|ko|dc|dk|duoc|lich|lih|xep|xpe|sua|chih|chinh|them|thme|xoa|huy|doi|cong|viec|cv|nhom|nhm|thu|ththu|tuan|ngay|hom|mai|sang|chieu|toi|khung|khug|trong|khong|nhu|the|nao|ntn|lam|lm|sao|kieu|cach|huong|dan|gio|buoi|nghi|tap|kham|thay|vi|giup|cho|voi|vs|cua|nay|sau|qua|han|bao|nhac|thong|tai|khoan|mat|khau|du|an|viec|di|ve|o|dau|nut)\b/i;
+
+const EN_CLEAR_TOKEN_RE =
+  /\b(what|where|when|why|how|please|could|would|should|can|help|explain|create|schedule|reschedule|delete|update|remove|show|list|check|tomorrow|today|week|month|morning|afternoon|evening|meeting|deadline|feature|settings|profile|notifications|my|your|the|this|that|with|from|into|about|is|are|do|does|have|want|need)\b/gi;
+
 export function detectUserLanguage(text: string): Lang {
   if (
     /[àáạảãăắằẳẵặâấầẩẫậđèéẹẻẽêếềểễệìíịỉĩòóọỏõôốồổỗộơớờởỡợùúụủũưứừửữựỳýỵỷỹ]/i.test(
@@ -30,9 +36,18 @@ export function detectUserLanguage(text: string): Lang {
     return "fr";
   }
   if (/[a-zA-Z]/.test(text)) {
-    return "en";
+    // Tiếng Việt không dấu / teencode / sai chính tả (vd: "chih sua lih trong khug chat dc ko")
+    if (VI_ASCII_TOKEN_RE.test(text)) {
+      return "vi";
+    }
+    const enMatches = text.match(EN_CLEAR_TOKEN_RE) || [];
+    if (enMatches.length >= 2) {
+      return "en";
+    }
+    // Ứng dụng TaskMind AI hướng tới người dùng Việt: mặc định tiếng Việt nếu không rõ ràng là tiếng Anh
+    return "vi";
   }
-  return "unknown";
+  return "vi";
 }
 
 // ─── Resolve target learning language from context ───────────────────────────
@@ -377,8 +392,10 @@ Chọn đúng 1 trong 3 trường hợp dưới đây theo yêu cầu người d
 TRƯỜNG HỢP A — Điều chỉnh thói quen / ngày nghỉ / ngủ nướng (Single-day exception):
 - Áp dụng khi người dùng xin nghỉ làm, ngủ nướng, dậy muộn, hoặc thay thế 1 hoạt động trong ngày.
 - Trả lời ngay trong 1 lượt (KHÔNG hỏi vặn lại, KHÔNG gọi propose_schedule/get_free_busy_report).
-- Dùng danh sách "Thói quen sinh hoạt" và "Lịch trình đã lên lịch" bên dưới, tính đúng ISO date (YYYY-MM-DD, GMT+7), giữ nguyên cuộc họp cố định.
-- Giải thích ngắn 1–2 đoạn và BẮT BUỘC kết thúc bằng block \`\`\`json_schedule_action (type: "schedule_adjustment", targetDate, targetDayVi, summary, actions: cancel_routine / replace / create_event).
+- Dùng danh sách "Thói quen sinh hoạt" và "Lịch trình đã lên lịch" bên dưới, đối chiếu ĐÚNG ngày YYYY-MM-DD khớp chính xác thứ trong tuần từ ngữ cảnh lịch (GMT+7), giữ nguyên cuộc họp cố định.
+- Giải thích ngắn 1–2 đoạn và BẮT BUỘC kết thúc bằng block \`\`\`json_schedule_action với \`actions\` LUÔN LÀ MẢNG JSON \`[...]\` (TUYỆT ĐỐI không dùng object), theo mẫu:
+  \`{"type":"schedule_adjustment","targetDate":"YYYY-MM-DD","targetDayVi":"Thứ 5 (DD/MM/YYYY)","summary":"...","actions":[{"action":"replace","oldTitle":"...","newTitle":"...","start":"YYYY-MM-DDTHH:mm:00+07:00","end":"YYYY-MM-DDTHH:mm:00+07:00","time":"17:00 - 18:00"}]}\`
+- QUAN TRỌNG: \`json_schedule_action\` là khối code Markdown văn bản thuần trong câu trả lời, KHÔNG PHẢI function/tool — tuyệt đối không gọi tool tên \`json_schedule_action\`.
 
 TRƯỜNG HỢP B — Tạo 1 công việc / sự kiện cụ thể:
 - Khi người dùng yêu cầu tạo công việc cụ thể (ví dụ: "tạo task X 20h-22h") hoặc xác nhận ("tạo đi", "tạo luôn"): GỌI NGAY tool \`create_task(title, date, startTime?, endTime?, priority?, category?)\`.
@@ -390,6 +407,7 @@ TRƯỜNG HỢP C — Kiểm tra rảnh/bận hoặc lên lịch nhiều buổi/
 - User xác nhận ("ok", "chốt", "tạo đi") → gọi \`commit_proposal()\` ngay.
 
 KHUNG GIỜ & NGÀY: sáng=06:00-11:30 / trưa=11:00-13:30 / chiều=13:00-18:00 / tối=18:00-22:00. "tuần này"=Mon-Sun; mặc định=7 ngày tới (ISO +07:00).
+CHỊU LỖI NHẬP LIỆU: Tự hiểu câu viết tắt ('t2'-'t7', 'cn', 'ko', 'dc', 'hnay', 'nmai'), sai chính tả ('ththu 5', 'lih', 'xpe'), thiếu dấu câu, nói lái/đảo từ hoặc viết dài dòng thừa chữ — không bắt bẻ chính tả. Nếu thiếu giờ/ngày bắt buộc thì hỏi ngắn tối đa 1–2 câu kèm ví dụ.
 OUTPUT (in ${userLangName}): ngắn gọn, **bold** giờ.`,
 
     CHAT: `

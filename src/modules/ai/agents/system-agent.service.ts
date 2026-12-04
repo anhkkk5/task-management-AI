@@ -7,6 +7,7 @@ import {
 import type { Lang } from "../ai-intent";
 import { aiGuardrailService } from "./ai-guardrails.service";
 import {
+  cleanTypoAndSlang,
   kbRetriever,
   normalizeKbText,
   type KbModule,
@@ -355,7 +356,7 @@ export const systemAgent = {
       throw new Error("AI_DAILY_QUOTA_EXCEEDED");
     }
 
-    const normalized = normalizeKbText(params.message);
+    const normalized = cleanTypoAndSlang(normalizeKbText(params.message));
     const steps: AgentTraceStep[] = [];
     let sources: AgentCitation[] = [];
     let tasksCreated = 0;
@@ -490,7 +491,8 @@ NGUYÊN TẮC BẮT BUỘC CỦA SYSTEM AGENT:
 1. **Trung thực tuyệt đối với tài liệu hệ thống**: Khi trả lời câu hỏi về cách dùng, tính năng, thuật toán hoặc quy định trong tài liệu — CHỈ trả lời dựa trên phần TÀI LIỆU HỆ THỐNG bên dưới (hoặc kết quả tool \`search_system_docs\`). Tuyệt đối KHÔNG bịa nút bấm, route hay tính năng không tồn tại.
 2. **Dựa trên dữ liệu thật**: Khi phân tích công việc, quá hạn, nhóm hay khung giờ — dùng chính xác số liệu từ kết quả công cụ bên dưới; nếu danh sách trống thì nói rõ là trống.
 3. **Hướng dẫn hành động rõ ràng**: Trình bày ngắn gọn bằng gạch đầu dòng/bước đánh số, in đậm tên nút bấm, và chèn link Markdown nội bộ đúng route (ví dụ: [Mở trang Công việc](/tasks), [Mở trang Lịch](/calendar), [Mở trang Nhóm](/teams), [Mở trang Thông báo](/notifications), [Mở Hồ sơ](/profile)).
-4. **Khi không có trong tài liệu**: Nói rõ tài liệu hệ thống hiện chưa đề cập mục này (Quản trị viên có thể cập nhật thêm vào Kho Tài Liệu Hệ Thống để Agent học).
+4. **Chịu lỗi chính tả, nói lái, thiếu dấu, viết tắt, hỏi thiếu hoặc viết thừa**: Tự hiểu đúng ý định người dùng dù họ gõ sai chính tả ('ththu 5', 'chih sua lih', 'xpe lich'), teencode ('ko', 'dc', 'ntn', 'kieu j', 't6'), đảo chữ/nói lái hay kể lan man nhiều chi tiết thừa; KHÔNG chê hay bắt bẻ chính tả. Nếu thiếu thông tin cốt lõi (ví dụ ngày/giờ cần tạo việc), trả lời phần đã hiểu rồi hỏi thêm tối đa 1–2 ý ngắn gọn.
+5. **Khi không có trong tài liệu**: Nói rõ tài liệu hệ thống hiện chưa đề cập mục này (Quản trị viên có thể cập nhật thêm vào Kho Tài Liệu Hệ Thống để Agent học).
 
 ${preContextBlocks.length > 0 ? preContextBlocks.join("\n\n") : "(Chưa có dữ liệu công cụ nạp sẵn — hãy gọi tool phù hợp nếu cần tra cứu tài liệu hoặc dữ liệu người dùng.)"}`;
 

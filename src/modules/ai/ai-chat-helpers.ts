@@ -11,6 +11,7 @@ import { Types } from "mongoose";
 import moment from "moment-timezone";
 import { aiRepository } from "./ai.repository";
 import { detectDomainFromTask } from "./ai-context";
+import { cleanTypoAndSlang, normalizeKbText } from "./agents/kb-retriever.service";
 
 // ─── Debug logging ───────────────────────────────────────────────────────────
 
@@ -58,11 +59,7 @@ export type ChatInput = {
 // ─── Text normalisation ──────────────────────────────────────────────────────
 
 export const normalizeForIntent = (text: string): string =>
-  text
-    .toLowerCase()
-    .replace(/đ/g, "d")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "");
+  cleanTypoAndSlang(normalizeKbText(text));
 
 // ─── Scheduling-request detection ────────────────────────────────────────────
 

@@ -35,6 +35,7 @@ const withTimeout = async <T>(
 ): Promise<T | null> => {
   return new Promise<T | null>((resolve) => {
     const timer = setTimeout(() => resolve(null), ms);
+    timer.unref?.();
     promise
       .then((res) => {
         clearTimeout(timer);
@@ -44,6 +45,27 @@ const withTimeout = async <T>(
         clearTimeout(timer);
         resolve(null);
       });
+  });
+};
+
+const rejectOnTimeout = async <T>(
+  promise: Promise<T>,
+  ms: number,
+  label = "EMBEDDING_TIMEOUT",
+): Promise<T> => {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(label)), ms);
+    timer.unref?.();
+    promise.then(
+      (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
   });
 };
 
@@ -153,6 +175,23 @@ const embedWithOpenAI = async (texts: string[]): Promise<EmbedTextsResult> => {
   };
 };
 
+const EMBEDDING_COOLDOWN_MS = 5 * 60 * 1000;
+const embeddingCooldownUntil = new Map<"openai" | "gemini", number>();
+
+const isEmbInCooldown = (provider: "openai" | "gemini"): boolean => {
+  const until = embeddingCooldownUntil.get(provider);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    embeddingCooldownUntil.delete(provider);
+    return false;
+  }
+  return true;
+};
+
+const markEmbCooldown = (provider: "openai" | "gemini") => {
+  embeddingCooldownUntil.set(provider, Date.now() + EMBEDDING_COOLDOWN_MS);
+};
+
 const embedWithGemini = async (texts: string[]): Promise<EmbedTextsResult> => {
   const apiKey = (process.env.GEMINI_API_KEY || "").trim();
   if (!apiKey) throw new Error("GEMINI_API_KEY_MISSING");
@@ -173,10 +212,18 @@ const embedWithGemini = async (texts: string[]): Promise<EmbedTextsResult> => {
   for (const modelName of candidates) {
     try {
       const model = genAI.getGenerativeModel({ model: modelName });
-      const vectors: number[][] = [];
-      for (const text of texts) {
-        const res = await model.embedContent(text);
-        vectors.push(res.embedding.values);
+      const vectors: number[][] = new Array(texts.length);
+      const BATCH_SIZE = 8;
+      for (let i = 0; i < texts.length; i += BATCH_SIZE) {
+        const slice = texts.slice(i, i + BATCH_SIZE);
+        const batchRes = await Promise.all(
+          slice.map((text) =>
+            rejectOnTimeout(model.embedContent(text), 4000, "GEMINI_EMB_TIMEOUT"),
+          ),
+        );
+        for (let j = 0; j < batchRes.length; j++) {
+          vectors[i + j] = batchRes[j].embedding.values;
+        }
       }
       return {
         vectors,
@@ -218,22 +265,39 @@ export const embeddingService = {
       return embedWithLocal(texts);
     }
 
-    if ((process.env.OPENAI_API_KEY || "").trim()) {
+    const preferredEmb = (process.env.AI_EMBEDDING_PROVIDER || "")
+      .trim()
+      .toLowerCase();
+
+    if (
+      preferredEmb !== "gemini" &&
+      (process.env.OPENAI_API_KEY || "").trim() &&
+      !isEmbInCooldown("openai")
+    ) {
       try {
-        return await embedWithOpenAI(texts);
+        return await rejectOnTimeout(
+          embedWithOpenAI(texts),
+          3000,
+          "OPENAI_EMB_TIMEOUT",
+        );
       } catch (err: any) {
+        markEmbCooldown("openai");
         console.warn(
-          `[embeddingService] OpenAI embedding failed (${err?.message || "UNKNOWN"}), falling back.`,
+          `[embeddingService] OpenAI embedding failed (${err?.message || "UNKNOWN"}), falling back (cooldown 5m).`,
         );
       }
     }
 
-    if ((process.env.GEMINI_API_KEY || "").trim()) {
+    if (
+      (process.env.GEMINI_API_KEY || "").trim() &&
+      !isEmbInCooldown("gemini")
+    ) {
       try {
         return await embedWithGemini(texts);
       } catch (err: any) {
+        markEmbCooldown("gemini");
         console.warn(
-          `[embeddingService] Gemini embedding failed (${err?.message || "UNKNOWN"}), falling back.`,
+          `[embeddingService] Gemini embedding failed (${err?.message || "UNKNOWN"}), falling back (cooldown 5m).`,
         );
       }
     }
@@ -350,11 +414,23 @@ export const embeddingService = {
       }
     }
 
+    if (isEmbInCooldown(preferredProvider)) {
+      return null;
+    }
+
     try {
       const res =
         preferredProvider === "openai"
-          ? await embedWithOpenAI([trimmed])
-          : await embedWithGemini([trimmed]);
+          ? await rejectOnTimeout(
+              embedWithOpenAI([trimmed]),
+              1500,
+              "OPENAI_Q_EMB_TIMEOUT",
+            )
+          : await rejectOnTimeout(
+              embedWithGemini([trimmed]),
+              1800,
+              "GEMINI_Q_EMB_TIMEOUT",
+            );
       const vec = res.vectors[0];
       if (!vec?.length) return null;
 
@@ -378,6 +454,7 @@ export const embeddingService = {
 
       return vec;
     } catch (err: any) {
+      markEmbCooldown(preferredProvider);
       console.warn(
         `[embeddingService] Query embedding failed for ${preferredProvider} (${err?.message || "UNKNOWN"}), falling back to BM25.`,
       );
@@ -388,5 +465,6 @@ export const embeddingService = {
   clearCache: (): void => {
     kbEmbeddingCache.clear();
     queryEmbeddingCache.clear();
+    embeddingCooldownUntil.clear();
   },
 };

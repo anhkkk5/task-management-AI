@@ -7,7 +7,7 @@ const toBool = (value: string | undefined, defaultValue: boolean): boolean => {
   return value.toLowerCase() === "true";
 };
 
-const getRedisOptions = () => {
+const getRedisOptions = (mode: "http" | "bullmq" = "http") => {
   const host = process.env.REDIS_HOST;
   const port = process.env.REDIS_PORT
     ? Number(process.env.REDIS_PORT)
@@ -27,25 +27,30 @@ const getRedisOptions = () => {
     password,
     ...(tlsEnabled ? { tls: {} } : {}),
     keepAlive: 10000,
-    connectTimeout: 10000,
-    retryStrategy: (times: number) => Math.min(times * 200, 3000),
-    maxRetriesPerRequest: null as any,
+    connectTimeout: mode === "http" ? 3000 : 10000,
+    ...(mode === "http" ? { commandTimeout: 2000 } : {}),
+    retryStrategy: (times: number) => Math.min(times * 300, 5000),
+    // BullMQ requires maxRetriesPerRequest: null; HTTP client must fail fast so APIs never hang
+    maxRetriesPerRequest: mode === "bullmq" ? (null as any) : 1,
   };
 };
 
 export const getRedis = (): Redis => {
   if (redisClient) return redisClient;
 
-  redisClient = new Redis(getRedisOptions());
+  redisClient = new Redis(getRedisOptions("http"));
   redisClient.on("error", (err) => {
     console.error("[Redis] Client error:", err.message);
   });
   return redisClient;
 };
 
+export const isRedisReady = (): boolean =>
+  Boolean(redisClient && redisClient.status === "ready");
+
 // Export config for BullMQ (needs plain object, not Redis instance)
 export const getRedisConfig = () => {
-  return getRedisOptions();
+  return getRedisOptions("bullmq");
 };
 
 let bullMqSupportCache: { supported: boolean; version: string | null } | null =

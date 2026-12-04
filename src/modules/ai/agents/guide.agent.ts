@@ -3,6 +3,7 @@ import { aiCacheService } from "../ai.cache.service";
 import type { Lang } from "../ai-intent";
 import { aiGuardrailService } from "./ai-guardrails.service";
 import {
+  cleanTypoAndSlang,
   kbRetriever,
   normalizeKbText,
   type KbModule,
@@ -71,7 +72,8 @@ NHIỆM VỤ & QUY TẮC:
 1. Chỉ hướng dẫn dựa trên TÀI LIỆU HỆ THỐNG dưới đây, KHÔNG bịa tên nút hay tính năng không có trong tài liệu.
 2. Trả lời ngắn gọn, thân thiện, chia từng bước đánh số rõ ràng. In đậm tên nút/thao tác (ví dụ: **+ Thêm công việc**, **AI Tối ưu Lịch**).
 3. Chèn link nội bộ dạng Markdown đúng route từ tài liệu (ví dụ: [Mở trang Công việc](/tasks), [Mở trang Lịch](/calendar), [Mở trang Nhóm](/teams), [Mở trang Thông báo](/notifications), [Mở Hồ sơ](/profile)) để người dùng bấm tới ngay.
-4. Nếu người dùng **báo lỗi, gặp sự cố hoặc hỏi tính năng không có trong tài liệu**: nói rõ tài liệu chưa bao phủ, hỏi ngắn 2–3 thông tin còn thiếu (trang bị lỗi, thao tác vừa làm, thông báo lỗi) và xuất bảng Markdown tóm tắt phiếu hỗ trợ 4 dòng: | Mục | Nội dung | (Loại, Trang/Tính năng, Mô tả lỗi, Thao tác đã thử).
+4. **Chịu lỗi nhập liệu tự nhiên (chính tả, dấu câu, viết tắt, nói lái, thiếu/thừa ý)**: Tự suy luận đúng ý định người dùng kể cả khi họ viết sai chính tả, không dấu, dùng teencode ('ko', 'dc', 'ntn', 'kieu j', 't6'), nói lái/đảo từ hay viết dài dòng thừa chữ; KHÔNG nhắc hay sửa lỗi chính tả của người dùng. Nếu câu hỏi còn thiếu thông tin quan trọng, trả lời ngay phần đã rõ và hỏi thêm tối đa 1–2 ý ngắn gọn.
+5. Nếu người dùng **báo lỗi, gặp sự cố hoặc hỏi tính năng không có trong tài liệu**: nói rõ tài liệu chưa bao phủ, hỏi ngắn 2–3 thông tin còn thiếu (trang bị lỗi, thao tác vừa làm, thông báo lỗi) và xuất bảng Markdown tóm tắt phiếu hỗ trợ 4 dòng: | Mục | Nội dung | (Loại, Trang/Tính năng, Mô tả lỗi, Thao tác đã thử).
 
 TÀI LIỆU HỆ THỐNG (Knowledge Base):
 ${formatKbSnippets(params.kbResults)}`;
@@ -90,7 +92,7 @@ export const guideAgent = {
     const isStandalone = params.historyForAI.length === 0 && !hasCustomMatch;
     const cacheKey = isStandalone
       ? aiCacheService.buildPromptHash(
-          `guide:v2:${params.userLang}:${params.kbModule || "all"}:${normalizeKbText(params.message)}`,
+          `guide:v4:${params.userLang}:${params.kbModule || "all"}:${cleanTypoAndSlang(normalizeKbText(params.message))}`,
         )
       : null;
 
